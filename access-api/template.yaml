@@ -1,0 +1,116 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: Relay demo access - visitors request access, owner approves by email, visitor IP is allowed on the demo security group for a limited time.
+
+Parameters:
+  SecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: Security group of the Relay demo EC2 instance
+  DemoPorts:
+    Type: String
+    Default: "80"
+    Description: Comma-separated TCP ports to open for approved visitors (e.g. "80" or "80,8000")
+  OwnerEmail:
+    Type: String
+    Description: Where approval emails go (must be verified in SES)
+  SenderEmail:
+    Type: String
+    Default: ""
+    Description: From address for approval emails (verified in SES). Empty = OwnerEmail
+  DemoUrl:
+    Type: String
+    Description: Demo address shown to approved visitors, e.g. http://<elastic-ip>/
+  AccessHours:
+    Type: Number
+    Default: 48
+  AllowedOrigin:
+    Type: String
+    Default: https://shreyas-bk24.github.io
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 15
+    MemorySize: 256
+    Architectures: [arm64]
+
+Resources:
+  Requests:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: id, AttributeType: S }
+        - { AttributeName: ip, AttributeType: S }
+        - { AttributeName: status, AttributeType: S }
+      KeySchema:
+        - { AttributeName: id, KeyType: HASH }
+      GlobalSecondaryIndexes:
+        - IndexName: by_ip
+          KeySchema: [{ AttributeName: ip, KeyType: HASH }]
+          Projection: { ProjectionType: ALL }
+        - IndexName: by_status
+          KeySchema: [{ AttributeName: status, KeyType: HASH }]
+          Projection: { ProjectionType: ALL }
+      TimeToLiveSpecification: { AttributeName: ttl, Enabled: true }
+
+  Api:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowOrigins: [!Ref AllowedOrigin]
+        AllowMethods: [GET, POST]
+        AllowHeaders: [content-type]
+        MaxAge: 600
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 10
+        ThrottlingRateLimit: 2
+
+  AccessFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: app.handler
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref Requests
+          SECURITY_GROUP_ID: !Ref SecurityGroupId
+          DEMO_PORTS: !Ref DemoPorts
+          OWNER_EMAIL: !Ref OwnerEmail
+          SENDER_EMAIL: !Ref SenderEmail
+          DEMO_URL: !Ref DemoUrl
+          ACCESS_HOURS: !Ref AccessHours
+          ALLOWED_ORIGIN: !Ref AllowedOrigin
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref Requests }
+        - Statement:
+            - Effect: Allow
+              Action: [ec2:AuthorizeSecurityGroupIngress, ec2:RevokeSecurityGroupIngress]
+              Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/${SecurityGroupId}
+            - Effect: Allow
+              Action: [ses:SendEmail]
+              Resource: "*"
+      Events:
+        Create:
+          Type: HttpApi
+          Properties: { ApiId: !Ref Api, Method: POST, Path: /requests }
+        Status:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref Api
+            Method: GET
+            Path: "/requests/{id}"
+        ReviewPage:
+          Type: HttpApi
+          Properties: { ApiId: !Ref Api, Method: GET, Path: /review }
+        ReviewAction:
+          Type: HttpApi
+          Properties: { ApiId: !Ref Api, Method: POST, Path: /review }
+        Cleanup:
+          Type: Schedule
+          Properties: { Schedule: rate(15 minutes) }
+
+Outputs:
+  ApiUrl:
+    Description: Paste this into API_BASE in index.html
+    Value: !Sub https://${Api}.execute-api.${AWS::Region}.amazonaws.com

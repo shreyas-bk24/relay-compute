@@ -1,0 +1,327 @@
+"""Relay demo access: visitors request access, the owner approves by email,
+and the visitor's IP is added to the demo security group for a limited time.
+
+Routes (API Gateway HTTP API, payload v2):
+  POST /requests        visitor submits name/email/company/reason
+  GET  /requests/{id}   visitor polls status (only from the same IP)
+  GET  /review          owner opens the link from the email (shows details)
+  POST /review          owner approves or rejects (form post, single use)
+Scheduled event:        revokes access whose time is up
+"""
+import base64
+import hashlib
+import hmac
+import html
+import ipaddress
+import json
+import os
+import re
+import secrets
+import time
+import urllib.parse
+from datetime import datetime, timezone
+
+import boto3
+from boto3.dynamodb.conditions import Key
+from botocore.exceptions import ClientError
+
+TABLE = os.environ["TABLE_NAME"]
+SG_ID = os.environ["SECURITY_GROUP_ID"]
+PORTS = [int(p) for p in os.environ.get("DEMO_PORTS", "80").split(",") if p.strip()]
+OWNER_EMAIL = os.environ["OWNER_EMAIL"]
+SENDER_EMAIL = os.environ.get("SENDER_EMAIL") or OWNER_EMAIL
+DEMO_URL = os.environ.get("DEMO_URL", "")
+ACCESS_HOURS = int(os.environ.get("ACCESS_HOURS", "48"))
+ALLOWED_ORIGIN = os.environ.get("ALLOWED_ORIGIN", "*")
+
+_ddb = boto3.resource("dynamodb").Table(TABLE)
+_ec2 = boto3.client("ec2")
+_ses = boto3.client("ses")
+
+EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,190}\.[^@\s]{2,}$")
+ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,40}$")
+
+
+# ---------- helpers ----------
+
+def _json(status, body):
+    return {
+        "statusCode": status,
+        "headers": {"content-type": "application/json", "cache-control": "no-store"},
+        "body": json.dumps(body),
+    }
+
+
+def _html(status, body):
+    page = (
+        "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+        "<meta name=robots content=noindex><title>Relay demo access</title>"
+        "<style>body{font:16px/1.5 system-ui,sans-serif;max-width:36rem;margin:3rem auto;padding:0 1rem;"
+        "background:#03060F;color:#E9ECFF}dt{color:#949BC4;margin-top:.6rem}dd{margin:0}"
+        "button{font:600 1rem system-ui;padding:.7rem 1.2rem;border-radius:10px;border:0;cursor:pointer;margin-right:.5rem}"
+        ".ok{background:#2E7BFF;color:#fff}.no{background:#1E2A55;color:#E9ECFF}</style>" + body
+    )
+    return {"statusCode": status, "headers": {"content-type": "text/html; charset=utf-8", "cache-control": "no-store"}, "body": page}
+
+
+def _hash(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def _now():
+    return int(time.time())
+
+
+def _iso(ts):
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def _clean(value, limit):
+    return re.sub(r"[\x00-\x1f\x7f]", " ", str(value or "")).strip()[:limit]
+
+
+def _source_ip(event):
+    ip = event.get("requestContext", {}).get("http", {}).get("sourceIp", "")
+    return str(ipaddress.ip_address(ip))  # raises ValueError if missing or malformed
+
+
+def _body(event):
+    raw = event.get("body") or ""
+    if event.get("isBase64Encoded"):
+        raw = base64.b64decode(raw).decode("utf-8", "replace")
+    return raw
+
+
+def _base_url(event):
+    ctx = event.get("requestContext", {})
+    stage = ctx.get("stage", "$default")
+    prefix = "" if stage == "$default" else "/" + stage
+    return "https://" + ctx.get("domainName", "") + prefix
+
+
+def _ip_rule(ip):
+    addr = ipaddress.ip_address(ip)
+    if addr.version == 6:
+        return {"Ipv6Ranges": [{"CidrIpv6": f"{ip}/128", "Description": "relay-demo"}]}
+    return {"IpRanges": [{"CidrIp": f"{ip}/32", "Description": "relay-demo"}]}
+
+
+def _permissions(ip, req_id, until):
+    perms = []
+    for port in PORTS:
+        rule = _ip_rule(ip)
+        for rng in rule.get("IpRanges", []) + rule.get("Ipv6Ranges", []):
+            rng["Description"] = f"relay-demo {req_id} until {_iso(until)}"[:255]
+        perms.append({"IpProtocol": "tcp", "FromPort": port, "ToPort": port, **rule})
+    return perms
+
+
+def _grant(ip, req_id, until):
+    for perm in _permissions(ip, req_id, until):
+        try:
+            _ec2.authorize_security_group_ingress(GroupId=SG_ID, IpPermissions=[perm])
+        except ClientError as e:
+            if e.response["Error"]["Code"] != "InvalidPermission.Duplicate":
+                raise
+
+
+def _revoke(ip):
+    for port in PORTS:
+        perm = {"IpProtocol": "tcp", "FromPort": port, "ToPort": port, **_ip_rule(ip)}
+        for rng in perm.get("IpRanges", []) + perm.get("Ipv6Ranges", []):
+            rng.pop("Description", None)
+        try:
+            _ec2.revoke_security_group_ingress(GroupId=SG_ID, IpPermissions=[perm])
+        except ClientError as e:
+            if e.response["Error"]["Code"] != "InvalidPermission.NotFound":
+                raise
+
+
+# ---------- routes ----------
+
+def create_request(event):
+    try:
+        ip = _source_ip(event)
+        data = json.loads(_body(event) or "{}")
+    except (ValueError, json.JSONDecodeError):
+        return _json(400, {"error": "bad_request"})
+
+    if data.get("website"):  # honeypot field, hidden from people
+        return _json(202, {"id": secrets.token_urlsafe(12), "status": "pending"})
+
+    name = _clean(data.get("name"), 80)
+    email = _clean(data.get("email"), 254)
+    company = _clean(data.get("company"), 120)
+    reason = _clean(data.get("reason"), 600)
+    if not name or not EMAIL_RE.match(email):
+        return _json(400, {"error": "name_and_valid_email_required"})
+
+    # One open request per IP: return the existing one instead of emailing again.
+    existing = _ddb.query(
+        IndexName="by_ip",
+        KeyConditionExpression=Key("ip").eq(ip),
+    ).get("Items", [])
+    for item in existing:
+        if item["status"] == "pending" or (item["status"] == "approved" and int(item.get("expires_at", 0)) > _now()):
+            return _json(200, {"id": item["id"], "status": item["status"]})
+
+    req_id = secrets.token_urlsafe(12)
+    token = secrets.token_urlsafe(24)
+    now = _now()
+    _ddb.put_item(Item={
+        "id": req_id, "ip": ip, "name": name, "email": email, "company": company,
+        "reason": reason, "status": "pending", "created_at": now,
+        "token_hash": _hash(token), "ttl": now + 30 * 86400,
+    })
+
+    link = f"{_base_url(event)}/review?id={req_id}&t={urllib.parse.quote(token)}"
+    text = (
+        f"New Relay demo access request\n\nName: {name}\nEmail: {email}\nCompany: {company or '-'}\n"
+        f"IP: {ip}\nReason: {reason or '-'}\n\nReview it (approve or reject): {link}\n\n"
+        f"Approving opens ports {', '.join(map(str, PORTS))} to this IP for {ACCESS_HOURS} hours."
+    )
+    _ses.send_email(
+        Source=SENDER_EMAIL,
+        Destination={"ToAddresses": [OWNER_EMAIL]},
+        ReplyToAddresses=[email],
+        Message={
+            "Subject": {"Data": f"Relay demo request: {name}" + (f" ({company})" if company else "")},
+            "Body": {"Text": {"Data": text}},
+        },
+    )
+    return _json(201, {"id": req_id, "status": "pending"})
+
+
+def get_status(event, req_id):
+    if not ID_RE.match(req_id or ""):
+        return _json(404, {"error": "not_found"})
+    item = _ddb.get_item(Key={"id": req_id}).get("Item")
+    try:
+        ip = _source_ip(event)
+    except ValueError:
+        return _json(400, {"error": "bad_request"})
+    if not item or item["ip"] != ip:  # status, and the demo link, only for the requester's own IP
+        return _json(404, {"error": "not_found"})
+    status = item["status"]
+    if status == "approved" and int(item.get("expires_at", 0)) <= _now():
+        status = "expired"
+    body = {"id": req_id, "status": status}
+    if status == "approved":
+        body["demo_url"] = DEMO_URL
+        body["expires_at"] = _iso(int(item["expires_at"]))
+    return _json(200, body)
+
+
+def _load_for_review(req_id, token):
+    if not ID_RE.match(req_id or "") or not token:
+        return None
+    item = _ddb.get_item(Key={"id": req_id}).get("Item")
+    if not item or not hmac.compare_digest(item.get("token_hash", ""), _hash(token)):
+        return None
+    return item
+
+
+def review_page(event):
+    q = event.get("queryStringParameters") or {}
+    item = _load_for_review(q.get("id"), q.get("t"))
+    if not item:
+        return _html(404, "<h1>Link not valid</h1>")
+    e = html.escape
+    details = (
+        f"<h1>Demo access request</h1><dl>"
+        f"<dt>Name</dt><dd>{e(item['name'])}</dd><dt>Email</dt><dd>{e(item['email'])}</dd>"
+        f"<dt>Company</dt><dd>{e(item.get('company') or '-')}</dd><dt>IP</dt><dd>{e(item['ip'])}</dd>"
+        f"<dt>Reason</dt><dd>{e(item.get('reason') or '-')}</dd><dt>Status</dt><dd>{e(item['status'])}</dd></dl>"
+    )
+    if item["status"] != "pending":
+        return _html(200, details + "<p>This request has already been handled.</p>")
+    # A form post, not a GET link, so mail scanners that prefetch links can't approve anything.
+    form = (
+        f"<form method=post action='review'><input type=hidden name=id value='{e(item['id'])}'>"
+        f"<input type=hidden name=t value='{e(q.get('t'))}'>"
+        f"<p><button class=ok name=action value=approve>Approve for {ACCESS_HOURS} hours</button>"
+        f"<button class=no name=action value=reject>Reject</button></p></form>"
+    )
+    return _html(200, details + form)
+
+
+def review_action(event):
+    form = urllib.parse.parse_qs(_body(event))
+    req_id, token, action = (form.get(k, [""])[0] for k in ("id", "t", "action"))
+    item = _load_for_review(req_id, token)
+    if not item:
+        return _html(404, "<h1>Link not valid</h1>")
+    if item["status"] != "pending":
+        return _html(200, "<h1>Already handled</h1>")
+    if action == "approve":
+        until = _now() + ACCESS_HOURS * 3600
+        # Mark first (only if still pending), so two clicks can't both open the firewall.
+        try:
+            _ddb.update_item(
+                Key={"id": req_id},
+                UpdateExpression="SET #s = :a, expires_at = :u, token_hash = :x",
+                ConditionExpression="#s = :p",
+                ExpressionAttributeNames={"#s": "status"},
+                ExpressionAttributeValues={":a": "approved", ":u": until, ":x": "", ":p": "pending"},
+            )
+        except ClientError as e:
+            if e.response["Error"]["Code"] == "ConditionalCheckFailedException":
+                return _html(200, "<h1>Already handled</h1>")
+            raise
+        try:
+            _grant(item["ip"], req_id, until)
+        except ClientError:
+            # Put it back to pending so the owner can retry from the same email.
+            _ddb.update_item(
+                Key={"id": req_id},
+                UpdateExpression="SET #s = :p, token_hash = :h REMOVE expires_at",
+                ExpressionAttributeNames={"#s": "status"},
+                ExpressionAttributeValues={":p": "pending", ":h": item["token_hash"]},
+            )
+            raise
+        return _html(200, f"<h1>Approved</h1><p>{html.escape(item['ip'])} can reach the demo until {_iso(until)}. "
+                          f"Their page shows the demo link now.</p>")
+    if action == "reject":
+        _ddb.update_item(
+            Key={"id": req_id},
+            UpdateExpression="SET #s = :r, token_hash = :x",
+            ExpressionAttributeNames={"#s": "status"},
+            ExpressionAttributeValues={":r": "rejected", ":x": ""},
+        )
+        return _html(200, "<h1>Rejected</h1>")
+    return _html(400, "<h1>Unknown action</h1>")
+
+
+def expire_access():
+    now = _now()
+    resp = _ddb.query(
+        IndexName="by_status",
+        KeyConditionExpression=Key("status").eq("approved"),
+    )
+    revoked = 0
+    for item in resp.get("Items", []):
+        if int(item.get("expires_at", 0)) <= now:
+            _revoke(item["ip"])
+            _ddb.update_item(
+                Key={"id": item["id"]},
+                UpdateExpression="SET #s = :e",
+                ExpressionAttributeNames={"#s": "status"},
+                ExpressionAttributeValues={":e": "expired"},
+            )
+            revoked += 1
+    return {"revoked": revoked}
+
+
+def handler(event, context):
+    if event.get("source") == "aws.events" or event.get("cleanup"):
+        return expire_access()
+    route = event.get("routeKey", "")
+    if route == "POST /requests":
+        return create_request(event)
+    if route == "GET /requests/{id}":
+        return get_status(event, (event.get("pathParameters") or {}).get("id"))
+    if route == "GET /review":
+        return review_page(event)
+    if route == "POST /review":
+        return review_action(event)
+    return _json(404, {"error": "not_found"})

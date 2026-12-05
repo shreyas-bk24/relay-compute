@@ -123,11 +123,39 @@
   details[open] summary::after { content: "\2212"; }
   details p { color: #C8CDF0; margin: 0.6rem 0 0; }
 
+
+  /* Engineering */
+  .arch { display: grid; grid-template-columns: repeat(2, 1fr); gap: 1.25rem; margin-bottom: 2rem; }
+  .card { background: var(--deep); border: 1px solid var(--line); border-radius: 18px; padding: 1.5rem; }
+  .card h3 { font-size: 1.05rem; margin: 0 0 0.5rem; }
+  .card p { color: #C8CDF0; margin: 0; font-size: 0.97rem; }
+  .card code, .tag { font: 500 0.82rem var(--mono); color: var(--cyan); }
+  .doclinks { display: flex; flex-wrap: wrap; gap: 0.75rem; }
+
+  /* Demo access */
+  .demo { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 2.5rem; align-items: start; }
+  .demo ol { margin: 0; padding-left: 1.2rem; color: #C8CDF0; }
+  .demo ol li { margin-bottom: 0.5rem; }
+  form.req { background: var(--deep); border: 1px solid var(--line); border-radius: 18px; padding: 1.5rem; display: grid; gap: 1rem; }
+  .field { display: grid; gap: 0.35rem; }
+  .field label { font-size: 0.9rem; color: var(--muted); }
+  .field input, .field textarea { font: 400 1rem var(--body); color: var(--text); background: var(--night); border: 1px solid var(--line); border-radius: 10px; padding: 0.7rem 0.85rem; }
+  .field textarea { min-height: 5.5rem; resize: vertical; }
+  .field input:focus-visible, .field textarea:focus-visible { outline: 2px solid var(--volt); outline-offset: 1px; }
+  .hp { position: absolute; left: -9999px; width: 1px; height: 1px; overflow: hidden; }
+  .status { border-radius: 12px; padding: 1rem 1.1rem; background: var(--panel); }
+  .status b { font-family: var(--mono); font-weight: 500; }
+  .status.pending b { color: var(--violet); }
+  .status.approved b { color: var(--cyan); }
+  .status.rejected b, .status.error b { color: #FF8FA3; }
+  .status p { margin: 0.35rem 0 0; color: #C8CDF0; }
+  .btn[disabled] { opacity: 0.6; cursor: wait; }
+
   footer { border-top: 1px solid var(--line); padding: 2rem 0 3rem; color: var(--muted); font-size: 0.92rem; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 1rem; }
 
   @media (max-width: 56rem) {
     .hero { grid-template-columns: 1fr; padding-top: 2rem; gap: 2rem; }
-    .steps, .fit, .sides { grid-template-columns: 1fr; }
+    .steps, .fit, .sides, .arch, .demo { grid-template-columns: 1fr; }
     .top nav { display: none; }
     .log li { grid-template-columns: 1fr; gap: 0.2rem; }
   }
@@ -145,6 +173,8 @@
       <a href="#how">How it works</a>
       <a href="#workloads">Workloads</a>
       <a href="#progress">Progress</a>
+      <a href="#engineering">Engineering</a>
+      <a href="#demo">Live demo</a>
       <a href="#join">Join</a>
     </nav>
   </header>
@@ -240,6 +270,58 @@
       </ul>
     </section>
 
+    <section id="engineering" aria-labelledby="eng-title">
+      <h2 class="sec" id="eng-title">Under the hood</h2>
+      <p class="sec-lede">A Rust node agent on each machine, a coordinator in the cloud, and one persistent connection between them. The full design, with the trade-offs and what we tried first, is in the design doc.</p>
+      <div class="arch">
+        <div class="card">
+          <h3>Rust node agent <span class="tag">relay-node-agent</span></h3>
+          <p>Built as actors that talk by message passing: GPU telemetry, node state, enforcement and sandbox. Runs on Windows with NVIDIA RTX cards and on Apple Silicon.</p>
+        </div>
+        <div class="card">
+          <h3>Node-initiated gRPC <span class="tag">relay-proto</span></h3>
+          <p>Each node dials out and keeps one long-lived gRPC stream with heartbeats and automatic reconnect, so machines behind home NAT never open an inbound port.</p>
+        </div>
+        <div class="card">
+          <h3>Coordinator on AWS</h3>
+          <p>A Python/FastAPI coordinator on EC2 takes job submissions, matches them to free nodes with enough GPU memory and assigns them over gRPC. Checkpoints go through the agent to S3, never to the owner's disk.</p>
+        </div>
+        <div class="card">
+          <h3>Lock windows without driver support</h3>
+          <p>Consumer GPUs don't support NVML exclusive compute mode, so the agent enforces reserved windows in software: it stops competing GPU processes and records violations in a per-node reliability score.</p>
+        </div>
+      </div>
+      <div class="doclinks">
+        <a class="btn primary" href="https://drive.google.com/drive/folders/1KrjAIGF_gxBfF2NOE_RkVgkC0HjSw6eL?usp=sharing" target="_blank" rel="noopener">Read the design doc</a>
+        <a class="btn ghost" href="#demo">See it running</a>
+      </div>
+    </section>
+
+    <section id="demo" aria-labelledby="demo-title">
+      <h2 class="sec" id="demo-title">See the live demo</h2>
+      <div class="demo">
+        <div>
+          <p class="sec-lede" style="margin-bottom:1.25rem">The prototype runs on AWS behind an IP allowlist. Ask for access and we'll open it to your network for 48 hours.</p>
+          <ol>
+            <li>Send the form. We see the IP you're browsing from, so there's nothing to look up.</li>
+            <li>We review it, usually the same day.</li>
+            <li>Keep this page open, or come back to it from the same network. Once approved, the demo link appears here.</li>
+          </ol>
+        </div>
+        <div>
+          <form class="req" id="req-form" novalidate>
+            <div class="field"><label for="r-name">Name</label><input id="r-name" name="name" autocomplete="name" required maxlength="80"></div>
+            <div class="field"><label for="r-email">Work email</label><input id="r-email" name="email" type="email" autocomplete="email" required maxlength="254"></div>
+            <div class="field"><label for="r-company">Company</label><input id="r-company" name="company" autocomplete="organization" maxlength="120"></div>
+            <div class="field"><label for="r-reason">What would you like to see? (optional)</label><textarea id="r-reason" name="reason" maxlength="600"></textarea></div>
+            <div class="hp" aria-hidden="true"><label for="r-web">Website</label><input id="r-web" name="website" tabindex="-1" autocomplete="off"></div>
+            <div><button class="btn primary" id="r-send" type="submit">Request demo access</button></div>
+            <div class="status" id="r-status" role="status" aria-live="polite" hidden></div>
+          </form>
+        </div>
+      </div>
+    </section>
+
     <section id="join" aria-labelledby="join-title">
       <h2 class="sec" id="join-title">Build the network with us</h2>
       <p class="sec-lede">We're working with a small group of AI teams and GPU owners. Tell us which side you're on.</p>
@@ -273,7 +355,7 @@
       </details>
       <details>
         <summary>Is this live?</summary>
-        <p>Not publicly. The core job loop works on real hardware, and we're onboarding a small group of teams and owners first.</p>
+        <p>Not publicly. The core job loop works on real hardware, and we're onboarding a small group of teams and owners first. You can <a href="#demo">request access to the live demo</a>.</p>
       </details>
     </section>
   </main>
@@ -436,6 +518,89 @@
   packets.forEach(function (p) { p.t = 1; p.n.job.pending = false; });
   packets = [];
   loop();
+})();
+</script>
+
+<script>
+(function () {
+  // Set to the ApiUrl output of the access-api stack (no trailing slash).
+  var API_BASE = "";
+  var form = document.getElementById("req-form");
+  var send = document.getElementById("r-send");
+  var box = document.getElementById("r-status");
+  var KEY = "relay-demo-request";
+  var timer = null;
+
+  function store(id) { try { id ? localStorage.setItem(KEY, id) : localStorage.removeItem(KEY); } catch (e) {} }
+  function saved() { try { return localStorage.getItem(KEY); } catch (e) { return null; } }
+
+  function show(kind, title, text, link) {
+    box.hidden = false;
+    box.className = "status " + kind;
+    box.textContent = "";
+    var b = document.createElement("b"); b.textContent = title; box.appendChild(b);
+    var p = document.createElement("p"); p.textContent = text; box.appendChild(p);
+    if (link) {
+      var a = document.createElement("a");
+      a.className = "btn primary"; a.href = link; a.target = "_blank"; a.rel = "noopener";
+      a.textContent = "Open the demo"; a.style.marginTop = "0.8rem";
+      box.appendChild(a);
+    }
+  }
+
+  function render(d) {
+    if (d.status === "pending") {
+      show("pending", "Request received", "We'll review it shortly. This page checks every 20 seconds; you can also come back later from the same network.");
+      form.querySelectorAll("input, textarea, button").forEach(function (el) { el.disabled = true; });
+      return true;
+    }
+    if (d.status === "approved") {
+      show("approved", "Approved", "The demo is open to your network until " + d.expires_at + ".", d.demo_url);
+      form.querySelectorAll("input, textarea, button").forEach(function (el) { el.disabled = true; });
+      return false;
+    }
+    if (d.status === "rejected") { show("rejected", "Not approved", "We couldn't open the demo for this request. Message us on LinkedIn and we'll set up a walkthrough instead."); store(null); return false; }
+    if (d.status === "expired") { show("rejected", "Access ended", "Your 48 hours are up. Send a new request if you'd like another look."); store(null); enable(); return false; }
+    return false;
+  }
+
+  function enable() { form.querySelectorAll("input, textarea, button").forEach(function (el) { el.disabled = false; }); }
+
+  function poll(id) {
+    clearTimeout(timer);
+    fetch(API_BASE + "/requests/" + encodeURIComponent(id), { cache: "no-store" })
+      .then(function (r) { if (r.status === 404) { store(null); enable(); box.hidden = true; return null; } return r.json(); })
+      .then(function (d) { if (d && render(d)) timer = setTimeout(function () { poll(id); }, 20000); })
+      .catch(function () { timer = setTimeout(function () { poll(id); }, 60000); });
+  }
+
+  if (!API_BASE) {
+    send.disabled = true;
+    show("pending", "Opening soon", "Demo requests aren't switched on yet. Message us on LinkedIn for a walkthrough.");
+    return;
+  }
+
+  var existing = saved();
+  if (existing) poll(existing);
+
+  form.addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    var v = function (id) { return document.getElementById(id).value.trim(); };
+    var name = v("r-name"), email = v("r-email");
+    if (!name || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
+      show("error", "Check the form", "Add your name and a valid email address.");
+      return;
+    }
+    send.disabled = true;
+    fetch(API_BASE + "/requests", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: name, email: email, company: v("r-company"), reason: v("r-reason"), website: document.getElementById("r-web").value })
+    })
+      .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
+      .then(function (d) { store(d.id); if (render(d)) timer = setTimeout(function () { poll(d.id); }, 20000); })
+      .catch(function () { send.disabled = false; show("error", "Couldn't send", "Something went wrong. Try again in a minute, or message us on LinkedIn."); });
+  });
 })();
 </script>
 </body>
