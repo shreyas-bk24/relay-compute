@@ -9,6 +9,7 @@ Routes (API Gateway HTTP API, payload v2):
 Scheduled event:        revokes access whose time is up
 """
 import base64
+import logging
 import hashlib
 import hmac
 import html
@@ -30,6 +31,9 @@ SG_ID = os.environ["SECURITY_GROUP_ID"]
 PORTS = [int(p) for p in os.environ.get("DEMO_PORTS", "80").split(",") if p.strip()]
 OWNER_EMAIL = os.environ["OWNER_EMAIL"]
 SENDER_EMAIL = os.environ.get("SENDER_EMAIL") or OWNER_EMAIL
+SENDER_NAME = os.environ.get("SENDER_NAME", "Relay Compute")
+NOTIFY_VISITORS = os.environ.get("NOTIFY_VISITORS", "true").lower() == "true"
+SITE_URL = os.environ.get("SITE_URL", "https://shreyas-bk24.github.io/relay-compute/")
 DEMO_URL = os.environ.get("DEMO_URL", "")
 ACCESS_HOURS = int(os.environ.get("ACCESS_HOURS", "48"))
 ALLOWED_ORIGIN = os.environ.get("ALLOWED_ORIGIN", "*")
@@ -37,6 +41,9 @@ ALLOWED_ORIGIN = os.environ.get("ALLOWED_ORIGIN", "*")
 _ddb = boto3.resource("dynamodb").Table(TABLE)
 _ec2 = boto3.client("ec2")
 _ses = boto3.client("ses")
+
+log = logging.getLogger()
+log.setLevel(logging.INFO)
 
 EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,190}\.[^@\s]{2,}$")
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,40}$")
@@ -137,6 +144,33 @@ def _revoke(ip):
                 raise
 
 
+def _from():
+    name = SENDER_NAME.replace('"', "")
+    return f'"{name}" <{SENDER_EMAIL}>' if name else SENDER_EMAIL
+
+
+def _notify_visitor(item, subject, text):
+    """Email the visitor. Never fails the request: in the SES sandbox, unverified
+    addresses are rejected, and that must not block the owner's approval."""
+    if not NOTIFY_VISITORS:
+        return False
+    try:
+        _ses.send_email(
+            Source=_from(),
+            Destination={"ToAddresses": [item["email"]]},
+            ReplyToAddresses=[OWNER_EMAIL],
+            Message={"Subject": {"Data": subject}, "Body": {"Text": {"Data": text}}},
+        )
+        return True
+    except ClientError as e:
+        log.warning("visitor email to %s failed: %s", item["email"], e.response["Error"].get("Message"))
+        return False
+
+
+def _first(name):
+    return (name.split() or ["there"])[0]
+
+
 # ---------- routes ----------
 
 def create_request(event):
@@ -181,13 +215,21 @@ def create_request(event):
         f"Approving opens ports {', '.join(map(str, PORTS))} to this IP for {ACCESS_HOURS} hours."
     )
     _ses.send_email(
-        Source=SENDER_EMAIL,
+        Source=_from(),
         Destination={"ToAddresses": [OWNER_EMAIL]},
         ReplyToAddresses=[email],
         Message={
             "Subject": {"Data": f"Relay demo request: {name}" + (f" ({company})" if company else "")},
             "Body": {"Text": {"Data": text}},
         },
+    )
+    _notify_visitor(
+        {"email": email},
+        "We got your Relay demo request",
+        f"Hi {_first(name)},\n\nThanks for your interest in Relay Compute. We've received your request to see the "
+        f"live demo and will review it shortly, usually the same day.\n\nOnce it's approved, we'll email you the demo "
+        f"link. It will work from the network you sent the request from ({ip}) for {ACCESS_HOURS} hours.\n\n"
+        f"Relay Compute\n{SITE_URL}",
     )
     return _json(201, {"id": req_id, "status": "pending"})
 
@@ -279,14 +321,31 @@ def review_action(event):
                 ExpressionAttributeValues={":p": "pending", ":h": item["token_hash"]},
             )
             raise
+        emailed = _notify_visitor(
+            item,
+            "Your Relay demo access is approved",
+            f"Hi {_first(item['name'])},\n\nYour access to the Relay Compute live demo is approved.\n\n"
+            f"Demo: {DEMO_URL}\nOpen until: {_iso(until)}\n\nIt works from the network you requested it from "
+            f"({item['ip']}). If you've switched networks, send a new request from the site.\n\n"
+            f"Reply to this email with any questions, or if you'd like a walkthrough.\n\nRelay Compute\n{SITE_URL}",
+        )
+        note = "They've been emailed the demo link." if emailed else (
+            "Their page shows the demo link. The email to them didn't send (SES sandbox?), so you may want to email them yourself.")
         return _html(200, f"<h1>Approved</h1><p>{html.escape(item['ip'])} can reach the demo until {_iso(until)}. "
-                          f"Their page shows the demo link now.</p>")
+                          f"{html.escape(note)}</p>")
     if action == "reject":
         _ddb.update_item(
             Key={"id": req_id},
             UpdateExpression="SET #s = :r, token_hash = :x",
             ExpressionAttributeNames={"#s": "status"},
             ExpressionAttributeValues={":r": "rejected", ":x": ""},
+        )
+        _notify_visitor(
+            item,
+            "About your Relay demo request",
+            f"Hi {_first(item['name'])},\n\nThanks for your interest in Relay Compute. We can't open the live demo for "
+            f"this request right now. Reply to this email and we'll set up a walkthrough instead.\n\n"
+            f"Relay Compute\n{SITE_URL}",
         )
         return _html(200, "<h1>Rejected</h1>")
     return _html(400, "<h1>Unknown action</h1>")

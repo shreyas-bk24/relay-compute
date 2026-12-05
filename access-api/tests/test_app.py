@@ -51,8 +51,14 @@ def _cidrs(ec2, sg):
 
 
 def _token_from_email(app, monkeypatch):
-    sent = {}
-    monkeypatch.setattr(app._ses, "send_email", lambda **kw: sent.update(kw))
+    """Captures the owner's email in `sent`; visitor emails go to sent["visitor"]."""
+    sent = {"visitor": []}
+    def fake(**kw):
+        if kw["Destination"]["ToAddresses"] == ["owner@example.com"]:
+            sent.update(kw)
+        else:
+            sent["visitor"].append(kw)
+    monkeypatch.setattr(app._ses, "send_email", fake)
     return sent
 
 
@@ -99,11 +105,11 @@ def test_validation_dedupe_and_honeypot(env, monkeypatch):
     assert app.handler(_evt("POST /requests", body=json.dumps({"name": "x", "email": "bad"})), None)["statusCode"] == 400
     assert app.handler(_evt("POST /requests", body="not json"), None)["statusCode"] == 400
     hp = app.handler(_evt("POST /requests", body=json.dumps({"name": "b", "email": "b@b.co", "website": "spam"})), None)
-    assert hp["statusCode"] == 202 and not sent
+    assert hp["statusCode"] == 202 and "Message" not in sent and not sent["visitor"]
     a = json.loads(app.handler(_evt("POST /requests", body=json.dumps({"name": "a", "email": "a@a.co"})), None)["body"])
-    sent.clear()
+    sent.clear(); sent["visitor"] = []
     b = json.loads(app.handler(_evt("POST /requests", body=json.dumps({"name": "a", "email": "a@a.co"})), None)["body"])
-    assert a["id"] == b["id"] and not sent  # second request from the same IP: no second email
+    assert a["id"] == b["id"] and "Message" not in sent and not sent["visitor"]  # same IP again: no new emails
 
 
 def test_reject(env, monkeypatch):
@@ -122,3 +128,35 @@ def test_html_is_escaped(env, monkeypatch):
     app.handler(_evt("POST /requests", body=json.dumps({"name": "<script>x</script>", "email": "a@a.co"})), None)
     q = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(re.search(r"https://\S+", sent["Message"]["Body"]["Text"]["Data"]).group(0)).query))
     assert "<script>x" not in app.handler(_evt("GET /review", qs=q), None)["body"]
+
+
+def test_visitor_emails(env, monkeypatch):
+    app, ec2, sg = env
+    sent = _token_from_email(app, monkeypatch)
+    rid = json.loads(app.handler(_evt("POST /requests", body=json.dumps({"name": "Ravi Teja", "email": "r@bytebeam.io"})), None)["body"])["id"]
+    got = sent["visitor"][0]
+    assert got["Destination"]["ToAddresses"] == ["r@bytebeam.io"]
+    assert got["Source"] == '"Relay Compute" <owner@example.com>'
+    assert "Hi Ravi," in got["Message"]["Body"]["Text"]["Data"]
+    t = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(re.search(r"https://\S+", sent["Message"]["Body"]["Text"]["Data"]).group(0)).query))["t"]
+    page = app.handler(_evt("POST /review", body=urllib.parse.urlencode({"id": rid, "t": t, "action": "approve"})), None)["body"]
+    approved = sent["visitor"][1]["Message"]["Body"]["Text"]["Data"]
+    assert "http://198.51.100.1/" in approved and "emailed the demo link" in page
+
+
+def test_visitor_email_failure_does_not_block_approval(env, monkeypatch):
+    app, ec2, sg = env
+    from botocore.exceptions import ClientError
+    owner = {}
+    def fake(**kw):
+        if kw["Destination"]["ToAddresses"] == ["owner@example.com"]:
+            owner.update(kw); return
+        raise ClientError({"Error": {"Code": "MessageRejected", "Message": "Email address is not verified."}}, "SendEmail")
+    monkeypatch.setattr(app._ses, "send_email", fake)
+    r = app.handler(_evt("POST /requests", body=json.dumps({"name": "a", "email": "a@a.co"})), None)
+    assert r["statusCode"] == 201
+    rid = json.loads(r["body"])["id"]
+    t = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(re.search(r"https://\S+", owner["Message"]["Body"]["Text"]["Data"]).group(0)).query))["t"]
+    page = app.handler(_evt("POST /review", body=urllib.parse.urlencode({"id": rid, "t": t, "action": "approve"})), None)["body"]
+    assert "Approved" in page and "didn&#x27;t send" in page
+    assert _cidrs(ec2, sg) == [(80, "203.0.113.7/32"), (8000, "203.0.113.7/32")]

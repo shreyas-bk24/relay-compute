@@ -305,7 +305,7 @@
           <ol>
             <li>Send the form. We see the IP you're browsing from, so there's nothing to look up.</li>
             <li>We review it, usually the same day.</li>
-            <li>Keep this page open, or come back to it from the same network. Once approved, the demo link appears here.</li>
+            <li>Once approved, we email you the demo link. It also appears here if you keep this page open or come back from the same network.</li>
           </ol>
         </div>
         <div>
@@ -550,7 +550,7 @@
 
   function render(d) {
     if (d.status === "pending") {
-      show("pending", "Request received", "We'll review it shortly. This page checks every 20 seconds; you can also come back later from the same network.");
+      show("pending", "Request received", "We've sent you a confirmation email and will review it shortly. We'll email you the demo link once it's approved.");
       form.querySelectorAll("input, textarea, button").forEach(function (el) { el.disabled = true; });
       return true;
     }

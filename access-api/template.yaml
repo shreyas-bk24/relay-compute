@@ -17,6 +17,18 @@ Parameters:
     Type: String
     Default: ""
     Description: From address for approval emails (verified in SES). Empty = OwnerEmail
+  SenderName:
+    Type: String
+    Default: Relay Compute
+    Description: Display name on outgoing emails
+  NotifyVisitors:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Email visitors when they request, and when they're approved or rejected (needs SES production access)
+  SiteUrl:
+    Type: String
+    Default: https://shreyas-bk24.github.io/relay-compute/
   DemoUrl:
     Type: String
     Description: Demo address shown to approved visitors, e.g. http://<elastic-ip>/
@@ -78,6 +90,9 @@ Resources:
           DEMO_PORTS: !Ref DemoPorts
           OWNER_EMAIL: !Ref OwnerEmail
           SENDER_EMAIL: !Ref SenderEmail
+          SENDER_NAME: !Ref SenderName
+          NOTIFY_VISITORS: !Ref NotifyVisitors
+          SITE_URL: !Ref SiteUrl
           DEMO_URL: !Ref DemoUrl
           ACCESS_HOURS: !Ref AccessHours
           ALLOWED_ORIGIN: !Ref AllowedOrigin
