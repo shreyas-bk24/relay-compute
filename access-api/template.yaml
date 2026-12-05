@@ -26,6 +26,21 @@ Parameters:
     Default: "true"
     AllowedValues: ["true", "false"]
     Description: Email visitors when they request, and when they're approved or rejected (needs SES production access)
+  TelegramBotToken:
+    Type: String
+    Default: ""
+    NoEcho: true
+    Description: Bot token from @BotFather. Empty = no Telegram alerts
+  TelegramChatId:
+    Type: String
+    Default: ""
+    Description: Your Telegram user id (the bot only accepts button taps from this id)
+  TelegramWebhookSecret:
+    Type: String
+    Default: ""
+    NoEcho: true
+    AllowedPattern: "^[A-Za-z0-9_-]{0,256}$"
+    Description: Random string (letters, digits, _ and -). Protects the webhook and the one-time setup link
   SiteUrl:
     Type: String
     Default: https://shreyas-bk24.github.io/relay-compute/
@@ -93,6 +108,9 @@ Resources:
           SENDER_NAME: !Ref SenderName
           NOTIFY_VISITORS: !Ref NotifyVisitors
           SITE_URL: !Ref SiteUrl
+          TELEGRAM_BOT_TOKEN: !Ref TelegramBotToken
+          TELEGRAM_CHAT_ID: !Ref TelegramChatId
+          TELEGRAM_WEBHOOK_SECRET: !Ref TelegramWebhookSecret
           DEMO_URL: !Ref DemoUrl
           ACCESS_HOURS: !Ref AccessHours
           ALLOWED_ORIGIN: !Ref AllowedOrigin
@@ -121,6 +139,12 @@ Resources:
         ReviewAction:
           Type: HttpApi
           Properties: { ApiId: !Ref Api, Method: POST, Path: /review }
+        TelegramWebhook:
+          Type: HttpApi
+          Properties: { ApiId: !Ref Api, Method: POST, Path: /telegram }
+        TelegramSetup:
+          Type: HttpApi
+          Properties: { ApiId: !Ref Api, Method: GET, Path: /telegram/setup }
         Cleanup:
           Type: Schedule
           Properties: { Schedule: rate(15 minutes) }

@@ -160,3 +160,76 @@ def test_visitor_email_failure_does_not_block_approval(env, monkeypatch):
     page = app.handler(_evt("POST /review", body=urllib.parse.urlencode({"id": rid, "t": t, "action": "approve"})), None)["body"]
     assert "Approved" in page and "didn&#x27;t send" in page
     assert _cidrs(ec2, sg) == [(80, "203.0.113.7/32"), (8000, "203.0.113.7/32")]
+
+
+@pytest.fixture
+def tg(env, monkeypatch):
+    app, ec2, sg = env
+    monkeypatch.setattr(app, "TG_TOKEN", "123:abc")
+    monkeypatch.setattr(app, "TG_CHAT_ID", "555")
+    monkeypatch.setattr(app, "TG_SECRET", "s3cret")
+    calls = []
+    def fake_tg(method, payload):
+        calls.append((method, payload))
+        return {"message_id": 42} if method == "sendMessage" else True
+    monkeypatch.setattr(app, "_tg", fake_tg)
+    sent = _token_from_email(app, monkeypatch)
+    return app, ec2, sg, calls, sent
+
+
+def _tap(app, data, user="555", secret="s3cret"):
+    upd = {"callback_query": {"id": "cb1", "data": data, "from": {"id": int(user)}, "message": {"chat": {"id": int(user)}, "message_id": 42}}}
+    return app.handler({"routeKey": "POST /telegram", "headers": {"X-Telegram-Bot-Api-Secret-Token": secret},
+                        "body": json.dumps(upd), "requestContext": {"http": {"sourceIp": "149.154.167.1"}}}, None)
+
+
+def test_telegram_approve(tg):
+    app, ec2, sg, calls, sent = tg
+    rid = json.loads(app.handler(_evt("POST /requests", body=json.dumps({"name": "Ravi", "email": "r@b.io", "company": "Bytebeam"})), None)["body"])["id"]
+    method, card = calls[0]
+    assert method == "sendMessage" and "Bytebeam" in card["text"]
+    assert card["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == f"a:{rid}"
+    calls.clear()
+    assert _tap(app, f"a:{rid}")["statusCode"] == 200
+    assert _cidrs(ec2, sg) == [(80, "203.0.113.7/32"), (8000, "203.0.113.7/32")]
+    methods = [m for m, _ in calls]
+    assert "answerCallbackQuery" in methods and "editMessageText" in methods
+    edit = [p for m, p in calls if m == "editMessageText"][0]
+    assert edit["message_id"] == 42 and "Approved" in edit["text"]
+    # second tap: no double grant
+    calls.clear(); _tap(app, f"a:{rid}")
+    assert [p for m, p in calls if m == "answerCallbackQuery"][0]["text"] == "Already handled"
+
+
+def test_telegram_rejects_strangers_and_bad_secret(tg):
+    app, ec2, sg, calls, sent = tg
+    rid = json.loads(app.handler(_evt("POST /requests", body=json.dumps({"name": "a", "email": "a@a.co"})), None)["body"])["id"]
+    assert _tap(app, f"a:{rid}", secret="wrong")["statusCode"] == 403
+    _tap(app, f"a:{rid}", user="999")
+    assert _cidrs(ec2, sg) == []
+    assert json.loads(app.handler(_evt("GET /requests/{id}", path={"id": rid}), None)["body"])["status"] == "pending"
+
+
+def test_email_approval_updates_telegram_card(tg):
+    app, ec2, sg, calls, sent = tg
+    rid = json.loads(app.handler(_evt("POST /requests", body=json.dumps({"name": "a", "email": "a@a.co"})), None)["body"])["id"]
+    t = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(re.search(r"https://\S+", sent["Message"]["Body"]["Text"]["Data"]).group(0)).query))["t"]
+    calls.clear()
+    app.handler(_evt("POST /review", body=urllib.parse.urlencode({"id": rid, "t": t, "action": "reject"})), None)
+    assert any(m == "editMessageText" and "Rejected" in p["text"] for m, p in calls)
+
+
+def test_telegram_setup_needs_key(tg):
+    app, ec2, sg, calls, sent = tg
+    r = app.handler(_evt("GET /telegram/setup", qs={"key": "nope"}), None)
+    assert r["statusCode"] == 403
+    r = app.handler(_evt("GET /telegram/setup", qs={"key": "s3cret"}), None)
+    assert r["statusCode"] == 200
+    hook = [p for m, p in calls if m == "setWebhook"][0]
+    assert hook["url"] == "https://api.example.com/telegram" and hook["secret_token"] == "s3cret"
+
+
+def test_no_telegram_configured_is_fine(env, monkeypatch):
+    app, ec2, sg = env
+    _token_from_email(app, monkeypatch)
+    assert app.handler(_evt("POST /requests", body=json.dumps({"name": "a", "email": "a@a.co"})), None)["statusCode"] == 201

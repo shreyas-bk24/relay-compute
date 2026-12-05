@@ -3,7 +3,7 @@
 Lets visitors to the Relay site request access to the live demo on EC2, which stays behind an IP allowlist.
 
 1. A visitor fills in the form on the site. The API records their IP as API Gateway sees it, so they don't type it.
-2. You get an email with their name, email, company, IP and reason, plus a review link.
+2. You get a **Telegram message with Approve / Reject buttons**, and an email with a review link. Use whichever is closer; the other updates itself.
 3. The review link opens a page with **Approve** and **Reject** buttons. It's a form post, so mail scanners that prefetch links can't approve anything. Each link works once.
 4. On approve, the Lambda adds `<their IP>/32` to the demo security group on the demo ports for 48 hours. The visitor's page then shows the demo link, and they get an email with it.
 5. Every 15 minutes a scheduled run removes access that has expired.
@@ -14,7 +14,8 @@ Stack: API Gateway HTTP API → one Python Lambda → DynamoDB, with SES for ema
 
 | When | To | What |
 | --- | --- | --- |
-| Request submitted | You | Details + review link |
+| Request submitted | You (Telegram) | Details + Approve / Reject buttons |
+| Request submitted | You (email) | Details + review link |
 | Request submitted | Visitor | "We got your request" |
 | Approved | Visitor | Demo link + when access ends; replies come to you |
 | Rejected | Visitor | Short note offering a walkthrough instead |
@@ -28,6 +29,15 @@ If a visitor email fails (for example while SES is still in sandbox mode), the a
 - **Request SES production access** (SES → Account dashboard → Request production access → Transactional). Until AWS approves it (usually about a day), SES only sends to verified addresses: your own emails work, but visitor emails don't.
 - **Know your demo port(s)** (e.g. `80` for the UI, or `80,8000` if the UI calls the coordinator directly from the browser).
 - **Install the AWS SAM CLI** and have AWS credentials configured (`aws configure`).
+
+## Telegram alerts (optional, recommended)
+
+1. In Telegram, message **@BotFather** → `/newbot` → pick a name (e.g. *Relay Demo Alerts*). It replies with a **bot token** like `123456:ABC...`.
+2. Message **@userinfobot**. It replies with your numeric **user id**: that's `TelegramChatId`.
+3. Open your new bot and press **Start** (a bot can't message you until you do).
+4. Pick a random **webhook secret**, e.g. run `openssl rand -hex 24`.
+
+The bot only accepts button taps from your user id, and Telegram's calls are checked against the secret.
 
 ## Deploy
 
@@ -43,7 +53,18 @@ sam deploy --guided
 #   SenderEmail:      leave empty to send from OwnerEmail
 #   SenderName:       Relay Compute
 #   DemoUrl:          http://<elastic-ip>/
+#   TelegramBotToken:      123456:ABC...   (from BotFather)
+#   TelegramChatId:        your numeric user id
+#   TelegramWebhookSecret: the random string from step 4
 ```
+
+Then connect the bot once by opening this in a browser:
+
+```
+<ApiUrl>/telegram/setup?key=<TelegramWebhookSecret>
+```
+
+You should get "Relay demo alerts are connected" in Telegram.
 
 The output `ApiUrl` is what the site needs: set `API_BASE` near the bottom of `index.html` to it, then commit and push.
 

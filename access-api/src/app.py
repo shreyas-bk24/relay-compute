@@ -20,6 +20,7 @@ import re
 import secrets
 import time
 import urllib.parse
+import urllib.request
 from datetime import datetime, timezone
 
 import boto3
@@ -37,6 +38,11 @@ SITE_URL = os.environ.get("SITE_URL", "https://shreyas-bk24.github.io/relay-comp
 DEMO_URL = os.environ.get("DEMO_URL", "")
 ACCESS_HOURS = int(os.environ.get("ACCESS_HOURS", "48"))
 ALLOWED_ORIGIN = os.environ.get("ALLOWED_ORIGIN", "*")
+TG_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+TG_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
+# A random string you choose. Telegram sends it back in a header on every webhook call,
+# and it unlocks the one-time /telegram/setup link.
+TG_SECRET = os.environ.get("TELEGRAM_WEBHOOK_SECRET", "")
 
 _ddb = boto3.resource("dynamodb").Table(TABLE)
 _ec2 = boto3.client("ec2")
@@ -223,6 +229,7 @@ def create_request(event):
             "Body": {"Text": {"Data": text}},
         },
     )
+    _tg_new_request({"id": req_id, "name": name, "email": email, "company": company, "reason": reason, "ip": ip})
     _notify_visitor(
         {"email": email},
         "We got your Relay demo request",
@@ -287,68 +294,190 @@ def review_page(event):
     return _html(200, details + form)
 
 
+class AlreadyHandled(Exception):
+    pass
+
+
+def _approve(item):
+    """Open the demo to the request's IP. Returns (until, emailed). Raises AlreadyHandled."""
+    req_id = item["id"]
+    until = _now() + ACCESS_HOURS * 3600
+    # Mark first (only if still pending), so two clicks can't both open the firewall.
+    try:
+        _ddb.update_item(
+            Key={"id": req_id},
+            UpdateExpression="SET #s = :a, expires_at = :u, token_hash = :x",
+            ConditionExpression="#s = :p",
+            ExpressionAttributeNames={"#s": "status"},
+            ExpressionAttributeValues={":a": "approved", ":u": until, ":x": "", ":p": "pending"},
+        )
+    except ClientError as e:
+        if e.response["Error"]["Code"] == "ConditionalCheckFailedException":
+            raise AlreadyHandled()
+        raise
+    try:
+        _grant(item["ip"], req_id, until)
+    except ClientError:
+        # Put it back to pending so the owner can retry.
+        _ddb.update_item(
+            Key={"id": req_id},
+            UpdateExpression="SET #s = :p, token_hash = :h REMOVE expires_at",
+            ExpressionAttributeNames={"#s": "status"},
+            ExpressionAttributeValues={":p": "pending", ":h": item.get("token_hash", "")},
+        )
+        raise
+    emailed = _notify_visitor(
+        item,
+        "Your Relay demo access is approved",
+        f"Hi {_first(item['name'])},\n\nYour access to the Relay Compute live demo is approved.\n\n"
+        f"Demo: {DEMO_URL}\nOpen until: {_iso(until)}\n\nIt works from the network you requested it from "
+        f"({item['ip']}). If you've switched networks, send a new request from the site.\n\n"
+        f"Reply to this email with any questions, or if you'd like a walkthrough.\n\nRelay Compute\n{SITE_URL}",
+    )
+    return until, emailed
+
+
+def _reject(item):
+    try:
+        _ddb.update_item(
+            Key={"id": item["id"]},
+            UpdateExpression="SET #s = :r, token_hash = :x",
+            ConditionExpression="#s = :p",
+            ExpressionAttributeNames={"#s": "status"},
+            ExpressionAttributeValues={":r": "rejected", ":x": "", ":p": "pending"},
+        )
+    except ClientError as e:
+        if e.response["Error"]["Code"] == "ConditionalCheckFailedException":
+            raise AlreadyHandled()
+        raise
+    _notify_visitor(
+        item,
+        "About your Relay demo request",
+        f"Hi {_first(item['name'])},\n\nThanks for your interest in Relay Compute. We can't open the live demo for "
+        f"this request right now. Reply to this email and we'll set up a walkthrough instead.\n\n"
+        f"Relay Compute\n{SITE_URL}",
+    )
+
+
+def _email_note(emailed):
+    return "They've been emailed the demo link." if emailed else (
+        "Their page shows the demo link. The email to them didn't send (SES sandbox?), so you may want to email them yourself.")
+
+
 def review_action(event):
     form = urllib.parse.parse_qs(_body(event))
     req_id, token, action = (form.get(k, [""])[0] for k in ("id", "t", "action"))
     item = _load_for_review(req_id, token)
     if not item:
         return _html(404, "<h1>Link not valid</h1>")
-    if item["status"] != "pending":
+    try:
+        if action == "approve":
+            until, emailed = _approve(item)
+            _tg_handled(item, f"Approved from email until {_iso(until)}")
+            return _html(200, f"<h1>Approved</h1><p>{html.escape(item['ip'])} can reach the demo until {_iso(until)}. "
+                              f"{html.escape(_email_note(emailed))}</p>")
+        if action == "reject":
+            _reject(item)
+            _tg_handled(item, "Rejected from email")
+            return _html(200, "<h1>Rejected</h1>")
+    except AlreadyHandled:
         return _html(200, "<h1>Already handled</h1>")
-    if action == "approve":
-        until = _now() + ACCESS_HOURS * 3600
-        # Mark first (only if still pending), so two clicks can't both open the firewall.
-        try:
-            _ddb.update_item(
-                Key={"id": req_id},
-                UpdateExpression="SET #s = :a, expires_at = :u, token_hash = :x",
-                ConditionExpression="#s = :p",
-                ExpressionAttributeNames={"#s": "status"},
-                ExpressionAttributeValues={":a": "approved", ":u": until, ":x": "", ":p": "pending"},
-            )
-        except ClientError as e:
-            if e.response["Error"]["Code"] == "ConditionalCheckFailedException":
-                return _html(200, "<h1>Already handled</h1>")
-            raise
-        try:
-            _grant(item["ip"], req_id, until)
-        except ClientError:
-            # Put it back to pending so the owner can retry from the same email.
-            _ddb.update_item(
-                Key={"id": req_id},
-                UpdateExpression="SET #s = :p, token_hash = :h REMOVE expires_at",
-                ExpressionAttributeNames={"#s": "status"},
-                ExpressionAttributeValues={":p": "pending", ":h": item["token_hash"]},
-            )
-            raise
-        emailed = _notify_visitor(
-            item,
-            "Your Relay demo access is approved",
-            f"Hi {_first(item['name'])},\n\nYour access to the Relay Compute live demo is approved.\n\n"
-            f"Demo: {DEMO_URL}\nOpen until: {_iso(until)}\n\nIt works from the network you requested it from "
-            f"({item['ip']}). If you've switched networks, send a new request from the site.\n\n"
-            f"Reply to this email with any questions, or if you'd like a walkthrough.\n\nRelay Compute\n{SITE_URL}",
-        )
-        note = "They've been emailed the demo link." if emailed else (
-            "Their page shows the demo link. The email to them didn't send (SES sandbox?), so you may want to email them yourself.")
-        return _html(200, f"<h1>Approved</h1><p>{html.escape(item['ip'])} can reach the demo until {_iso(until)}. "
-                          f"{html.escape(note)}</p>")
-    if action == "reject":
-        _ddb.update_item(
-            Key={"id": req_id},
-            UpdateExpression="SET #s = :r, token_hash = :x",
-            ExpressionAttributeNames={"#s": "status"},
-            ExpressionAttributeValues={":r": "rejected", ":x": ""},
-        )
-        _notify_visitor(
-            item,
-            "About your Relay demo request",
-            f"Hi {_first(item['name'])},\n\nThanks for your interest in Relay Compute. We can't open the live demo for "
-            f"this request right now. Reply to this email and we'll set up a walkthrough instead.\n\n"
-            f"Relay Compute\n{SITE_URL}",
-        )
-        return _html(200, "<h1>Rejected</h1>")
     return _html(400, "<h1>Unknown action</h1>")
+
+
+# ---------- Telegram ----------
+
+def _tg(method, payload):
+    """Call the Telegram Bot API. Returns the result, or None on failure (never raises)."""
+    if not TG_TOKEN:
+        return None
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{TG_TOKEN}/{method}",
+        data=json.dumps(payload).encode(),
+        headers={"content-type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return json.loads(r.read()).get("result")
+    except Exception as e:  # network, HTTP or JSON errors must not break the request
+        log.warning("telegram %s failed: %s", method, e)
+        return None
+
+
+def _tg_card(item):
+    e = html.escape
+    return (
+        f"<b>Relay demo request</b>\n"
+        f"<b>{e(item['name'])}</b>" + (f" · {e(item['company'])}" if item.get("company") else "") + "\n"
+        f"{e(item['email'])}\nIP <code>{e(item['ip'])}</code>"
+        + (f"\n\n<i>{e(item['reason'])}</i>" if item.get("reason") else "")
+    )
+
+
+def _tg_new_request(item):
+    res = _tg("sendMessage", {
+        "chat_id": TG_CHAT_ID,
+        "text": _tg_card(item),
+        "parse_mode": "HTML",
+        "reply_markup": {"inline_keyboard": [[
+            {"text": f"✅ Approve {ACCESS_HOURS}h", "callback_data": f"a:{item['id']}"},
+            {"text": "❌ Reject", "callback_data": f"r:{item['id']}"},
+        ]]},
+    })
+    if res and "message_id" in res:
+        _ddb.update_item(Key={"id": item["id"]}, UpdateExpression="SET tg_msg = :m",
+                         ExpressionAttributeValues={":m": res["message_id"]})
+
+
+def _tg_handled(item, outcome):
+    """Replace the buttons on the Telegram card with the outcome."""
+    msg = item.get("tg_msg")
+    if not msg:
+        fresh = _ddb.get_item(Key={"id": item["id"]}).get("Item") or {}
+        msg = fresh.get("tg_msg")
+    if msg:
+        _tg("editMessageText", {
+            "chat_id": TG_CHAT_ID, "message_id": int(msg), "parse_mode": "HTML",
+            "text": _tg_card(item) + f"\n\n<b>{html.escape(outcome)}</b>",
+        })
+
+
+def telegram_webhook(event):
+    headers = {k.lower(): v for k, v in (event.get("headers") or {}).items()}
+    if not TG_TOKEN or not TG_SECRET or not hmac.compare_digest(headers.get("x-telegram-bot-api-secret-token", ""), TG_SECRET):
+        return _json(403, {"error": "forbidden"})
+    try:
+        update = json.loads(_body(event) or "{}")
+    except json.JSONDecodeError:
+        return _json(200, {})
+    cq = update.get("callback_query")
+    if not cq:
+        return _json(200, {})
+    chat = str(((cq.get("message") or {}).get("chat") or {}).get("id", ""))
+    if chat != str(TG_CHAT_ID) or str((cq.get("from") or {}).get("id", "")) != str(TG_CHAT_ID):
+        _tg("answerCallbackQuery", {"callback_query_id": cq.get("id"), "text": "Not allowed"})
+        return _json(200, {})
+    action, _, req_id = (cq.get("data") or "").partition(":")
+    item = _ddb.get_item(Key={"id": req_id}).get("Item") if ID_RE.match(req_id) else None
+    if not item:
+        _tg("answerCallbackQuery", {"callback_query_id": cq["id"], "text": "Request not found"})
+        return _json(200, {})
+    try:
+        if action == "a":
+            until, emailed = _approve(item)
+            outcome = f"✅ Approved until {_iso(until)}" + ("" if emailed else " (visitor email didn't send)")
+        elif action == "r":
+            _reject(item)
+            outcome = "❌ Rejected"
+        else:
+            return _json(200, {})
+    except AlreadyHandled:
+        outcome = "Already handled"
+    except ClientError as e:
+        outcome = "⚠️ Failed: " + e.response["Error"].get("Code", "error")
+    _tg("answerCallbackQuery", {"callback_query_id": cq["id"], "text": outcome[:190]})
+    _tg_handled(item, outcome)
+    return _json(200, {})
 
 
 def expire_access():
@@ -371,6 +500,17 @@ def expire_access():
     return {"revoked": revoked}
 
 
+def telegram_setup(event):
+    """One-time: point the bot's webhook at this API. Open <ApiUrl>/telegram/setup?key=<TelegramWebhookSecret>."""
+    q = event.get("queryStringParameters") or {}
+    if not TG_TOKEN or not TG_SECRET or not hmac.compare_digest(q.get("key", ""), TG_SECRET):
+        return _json(403, {"error": "forbidden"})
+    ok = _tg("setWebhook", {"url": _base_url(event) + "/telegram", "secret_token": TG_SECRET,
+                            "allowed_updates": ["callback_query"]})
+    _tg("sendMessage", {"chat_id": TG_CHAT_ID, "text": "Relay demo alerts are connected. New requests will show up here."})
+    return _json(200, {"webhook_set": bool(ok)})
+
+
 def handler(event, context):
     if event.get("source") == "aws.events" or event.get("cleanup"):
         return expire_access()
@@ -383,4 +523,8 @@ def handler(event, context):
         return review_page(event)
     if route == "POST /review":
         return review_action(event)
+    if route == "POST /telegram":
+        return telegram_webhook(event)
+    if route == "GET /telegram/setup":
+        return telegram_setup(event)
     return _json(404, {"error": "not_found"})
