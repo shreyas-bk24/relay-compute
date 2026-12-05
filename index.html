@@ -291,7 +291,7 @@
             <div class="field"><label for="r-email">Work email</label><input id="r-email" name="email" type="email" autocomplete="email" required maxlength="254"></div>
             <div class="field"><label for="r-company">Company</label><input id="r-company" name="company" autocomplete="organization" maxlength="120"></div>
             <div class="field"><label for="r-reason">What would you like to see? (optional)</label><textarea id="r-reason" name="reason" maxlength="600"></textarea></div>
-            <div class="hp" aria-hidden="true"><label for="r-web">Website</label><input id="r-web" name="website" tabindex="-1" autocomplete="off"></div>
+            <div class="hp" aria-hidden="true"><label for="r-hp">Leave this empty</label><input id="r-hp" name="hp_field_x" tabindex="-1" autocomplete="new-password" data-lpignore="true" data-1p-ignore></div>
             <div><button class="btn primary" id="r-send" type="submit">Request demo access</button></div>
             <div class="status" id="r-status" role="status" aria-live="polite" hidden></div>
           </form>
@@ -584,7 +584,7 @@
     fetch(API_BASE + "/requests", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ name: name, email: email, company: v("r-company"), reason: v("r-reason"), website: document.getElementById("r-web").value })
+      body: JSON.stringify({ name: name, email: email, company: v("r-company"), reason: v("r-reason"), hp: document.getElementById("r-hp").value })
     })
       .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
       .then(function (d) {

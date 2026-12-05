@@ -105,7 +105,7 @@ def test_validation_dedupe_and_honeypot(env, monkeypatch):
     sent = _token_from_email(app, monkeypatch)
     assert app.handler(_evt("POST /requests", body=json.dumps({"name": "x", "email": "bad"})), None)["statusCode"] == 400
     assert app.handler(_evt("POST /requests", body="not json"), None)["statusCode"] == 400
-    hp = app.handler(_evt("POST /requests", body=json.dumps({"name": "b", "email": "b@b.co", "website": "spam"})), None)
+    hp = app.handler(_evt("POST /requests", body=json.dumps({"name": "b", "email": "b@b.co", "hp": "spam"})), None)
     assert hp["statusCode"] == 202 and "Message" not in sent and not sent["visitor"]
     a = json.loads(app.handler(_evt("POST /requests", body=json.dumps({"name": "a", "email": "a@a.co"})), None)["body"])
     sent.clear(); sent["visitor"] = []
@@ -256,3 +256,10 @@ def test_status_key_works_when_ip_changes(env, monkeypatch):
     assert r2["id"] == r["id"] and r2["key"] != r["key"]
     ok = _evt("GET /requests/{id}", ip="198.51.100.51", path={"id": r["id"]}, qs={"k": r2["key"]})
     assert app.handler(ok, None)["statusCode"] == 200
+
+
+def test_autofilled_website_field_is_ignored(env, monkeypatch):
+    app, ec2, sg = env
+    sent = _token_from_email(app, monkeypatch)
+    r = app.handler(_evt("POST /requests", body=json.dumps({"name": "a", "email": "a@a.co", "website": "https://me.dev"})), None)
+    assert r["statusCode"] == 201 and "Message" in sent

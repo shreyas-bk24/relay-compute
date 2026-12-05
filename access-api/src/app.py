@@ -187,7 +187,9 @@ def create_request(event):
     except (ValueError, json.JSONDecodeError):
         return _json(400, {"error": "bad_request"})
 
-    if data.get("website"):  # honeypot field, hidden from people
+    # Honeypot: a field hidden from people. Not called "website", because phone autofill filled that in
+    # and silently dropped real requests.
+    if data.get("hp"):
         return _json(202, {"id": secrets.token_urlsafe(12), "status": "pending"})
 
     name = _clean(data.get("name"), 80)
