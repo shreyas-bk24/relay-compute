@@ -156,7 +156,7 @@
   @media (max-width: 56rem) {
     .hero { grid-template-columns: 1fr; padding-top: 2rem; gap: 2rem; }
     .steps, .fit, .sides, .arch, .demo { grid-template-columns: 1fr; }
-    .top nav { display: none; }
+    .top nav a:not(.keep) { display: none; }
     .log li { grid-template-columns: 1fr; gap: 0.2rem; }
   }
 </style>
@@ -170,10 +170,10 @@
       <span><b>Relay</b><span class="light">Compute</span></span>
     </a>
     <nav aria-label="Sections">
+      <a class="keep" href="architecture.html">Architecture</a>
       <a href="#how">How it works</a>
       <a href="#workloads">Workloads</a>
       <a href="#progress">Progress</a>
-      <a href="#engineering">Engineering</a>
       <a href="#demo">Live demo</a>
       <a href="#join">Join</a>
     </nav>
@@ -268,33 +268,6 @@
         <li><span class="state wip">In progress</span><p>Checkpoint-based failover<span>If a machine goes away, the job resumes on another one.</span></p></li>
         <li><span class="state next">Next</span><p>Splitting larger models across machines<span>Running models too big for a single consumer GPU.</span></p></li>
       </ul>
-    </section>
-
-    <section id="engineering" aria-labelledby="eng-title">
-      <h2 class="sec" id="eng-title">Under the hood</h2>
-      <p class="sec-lede">A Rust node agent on each machine, a coordinator in the cloud, and one persistent connection between them. The full design, with the trade-offs and what we tried first, is in the design doc.</p>
-      <div class="arch">
-        <div class="card">
-          <h3>Rust node agent <span class="tag">relay-node-agent</span></h3>
-          <p>Built as actors that talk by message passing: GPU telemetry, node state, enforcement and sandbox. Runs on Windows with NVIDIA RTX cards and on Apple Silicon.</p>
-        </div>
-        <div class="card">
-          <h3>Node-initiated gRPC <span class="tag">relay-proto</span></h3>
-          <p>Each node dials out and keeps one long-lived gRPC stream with heartbeats and automatic reconnect, so machines behind home NAT never open an inbound port.</p>
-        </div>
-        <div class="card">
-          <h3>Coordinator on AWS</h3>
-          <p>A Python/FastAPI coordinator on EC2 takes job submissions, matches them to free nodes with enough GPU memory and assigns them over gRPC. Checkpoints go through the agent to S3, never to the owner's disk.</p>
-        </div>
-        <div class="card">
-          <h3>Lock windows without driver support</h3>
-          <p>Consumer GPUs don't support NVML exclusive compute mode, so the agent enforces reserved windows in software: it stops competing GPU processes and records violations in a per-node reliability score.</p>
-        </div>
-      </div>
-      <div class="doclinks">
-        <a class="btn primary" href="https://drive.google.com/drive/folders/1KrjAIGF_gxBfF2NOE_RkVgkC0HjSw6eL?usp=sharing" target="_blank" rel="noopener">Read the design doc</a>
-        <a class="btn ghost" href="#demo">See it running</a>
-      </div>
     </section>
 
     <section id="demo" aria-labelledby="demo-title">

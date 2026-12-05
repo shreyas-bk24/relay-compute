@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Architecture · Relay Compute</title>
+<meta name="description" content="How Relay Compute works under the hood: Rust node agent, node-initiated gRPC, a FastAPI coordinator on AWS, and software GPU lock windows.">
+<meta property="og:title" content="Relay Compute">
+<meta property="og:image" content="https://shreyas-bk24.github.io/relay-compute/og.jpg">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" type="image/png" href="mark.png">
+<meta property="og:description" content="Building decentralized compute infrastructure on the world's idle computers.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@300;400;600;700&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --night: #03060F;
+    --deep: #0A1024;
+    --panel: #111A38;
+    --line: #1E2A55;
+    --text: #E9ECFF;
+    --muted: #949BC4;
+    --volt: #2E7BFF;
+    --cyan: #19C8FF;
+    --violet: #8F6BFF;
+    --owner: #2A3462;
+    --display: "Montserrat", "Segoe UI", system-ui, sans-serif;
+    --body: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+    --mono: "IBM Plex Mono", ui-monospace, Menlo, monospace;
+  }
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; scroll-behavior: smooth; }
+  @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+  body { margin: 0; background: var(--night); color: var(--text); font: 400 1.0625rem/1.65 var(--body); }
+  a { color: var(--volt); text-underline-offset: 0.2em; }
+  a:focus-visible, button:focus-visible, input:focus-visible { outline: 2px solid var(--volt); outline-offset: 3px; }
+  .wrap { max-width: 72rem; margin: 0 auto; padding: 0 1.5rem; }
+
+  /* Top bar */
+  .top { display: flex; align-items: center; justify-content: space-between; padding: 1.25rem 0; }
+  .mark { display: flex; align-items: center; gap: 0.9rem; font-family: var(--display); font-size: 1.35rem; color: var(--text); text-decoration: none; letter-spacing: -0.01em; }
+  .mark .div { width: 1px; height: 1.6rem; background: #5A6282; }
+  .mark b { font-weight: 700; color: #FAFBFF; }
+  .mark .light { font-weight: 300; color: #DEE2EC; margin-left: 0.28em; }
+  .mark img { height: 40px; width: auto; }
+  .top nav { display: flex; gap: 1.5rem; font-size: 0.95rem; }
+  .top nav a { color: var(--muted); text-decoration: none; }
+  .top nav a:hover { color: var(--text); }
+
+  /* Hero */
+  .hero { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 3rem; align-items: center; padding: 3.5rem 0 4rem; }
+  h1 { font-family: var(--display); font-weight: 700; font-size: clamp(2.2rem, 4.6vw, 3.6rem); line-height: 1.08; letter-spacing: -0.02em; margin: 0 0 1.25rem; }
+  .lede { font-size: 1.2rem; color: #C8CDF0; max-width: 32rem; margin: 0 0 2rem; }
+  .ctas { display: flex; flex-wrap: wrap; gap: 0.75rem; }
+  .btn { display: inline-block; font: 600 1rem var(--body); padding: 0.8rem 1.3rem; border-radius: 10px; text-decoration: none; border: 1px solid transparent; cursor: pointer; }
+  .btn.primary { background: linear-gradient(90deg, var(--cyan), var(--volt) 55%, var(--violet)); color: #fff; }
+  .btn.primary:hover { filter: brightness(1.08); }
+  .btn.ghost { border-color: var(--line); color: var(--text); background: transparent; }
+  .btn.ghost:hover { border-color: var(--muted); }
+
+  /* Network console */
+  .console { background: var(--deep); border: 1px solid var(--line); border-radius: 18px; padding: 1.1rem 1.1rem 1.25rem; }
+  .console-head { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; margin-bottom: 0.6rem; }
+  .console-head h2 { font: 600 0.95rem var(--body); margin: 0; color: var(--text); }
+  .console-head .sim { font-size: 0.8rem; color: var(--muted); }
+  canvas#net { display: block; width: 100%; height: auto; aspect-ratio: 16 / 10; border-radius: 12px; background: radial-gradient(120% 100% at 50% 40%, #0E1838 0%, #050915 72%); cursor: pointer; }
+  .readout { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0.5rem; margin: 0.9rem 0 0.8rem; }
+  .stat { background: var(--panel); border-radius: 10px; padding: 0.55rem 0.75rem; }
+  .stat b { display: block; font: 500 1.35rem var(--mono); color: var(--text); }
+  .stat span { font-size: 0.8rem; color: var(--muted); }
+  .stat.idle b { color: var(--cyan); }
+  .stat.job b { color: var(--violet); }
+  .controls { display: flex; align-items: center; gap: 0.9rem; flex-wrap: wrap; }
+  .clock { font: 500 0.95rem var(--mono); min-width: 3.4rem; }
+  input[type=range] { flex: 1 1 12rem; accent-color: var(--cyan); }
+  .controls .btn { padding: 0.55rem 0.95rem; font-size: 0.92rem; }
+  .legend { display: flex; flex-wrap: wrap; gap: 1rem; margin-top: 0.8rem; font-size: 0.82rem; color: var(--muted); }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 0.4rem; vertical-align: -1px; }
+
+  section { padding: 4.5rem 0; border-top: 1px solid var(--line); }
+  h2.sec { font-family: var(--display); font-weight: 600; font-size: clamp(1.6rem, 3vw, 2.2rem); letter-spacing: -0.01em; line-height: 1.2; margin: 0 0 1rem; max-width: 40rem; }
+  .sec-lede { color: #C8CDF0; max-width: 40rem; margin: 0 0 2.5rem; }
+
+  /* How it works: real sequence, so numbered */
+  .steps { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(3, 1fr); gap: 1.5rem; counter-reset: step; }
+  .steps li { counter-increment: step; padding-top: 1rem; border-top: 2px solid var(--volt); }
+  .steps li::before { content: counter(step); font: 500 0.9rem var(--mono); color: var(--volt); }
+  .steps h3 { font-size: 1.15rem; margin: 0.35rem 0 0.4rem; }
+  .steps p { margin: 0; color: #C8CDF0; }
+
+  /* Workloads */
+  .fit { display: grid; grid-template-columns: 1fr 1fr; gap: 2.5rem; }
+  .fit h3 { font-size: 1.05rem; margin: 0 0 0.75rem; }
+  .fit ul { margin: 0; padding: 0; list-style: none; }
+  .fit li { padding: 0.65rem 0; border-bottom: 1px solid var(--line); }
+  .fit li span { display: block; color: var(--muted); font-size: 0.92rem; }
+  .fit .no li { color: var(--muted); }
+
+  /* Build log */
+  .log { margin: 0; padding: 0; list-style: none; max-width: 46rem; }
+  .log li { display: grid; grid-template-columns: 8rem 1fr; gap: 1rem; padding: 0.9rem 0; border-bottom: 1px solid var(--line); }
+  .log .state { font: 500 0.85rem var(--mono); }
+  .log .done { color: var(--volt); }
+  .log .wip { color: var(--violet); }
+  .log .next { color: var(--muted); }
+  .log p { margin: 0; }
+  .log p span { display: block; color: var(--muted); font-size: 0.92rem; }
+
+  /* Two sides */
+  .sides { display: grid; grid-template-columns: 1fr 1fr; gap: 1.25rem; }
+  .side { background: var(--deep); border: 1px solid var(--line); border-radius: 18px; padding: 1.75rem; }
+  .side.teams { border-top: 3px solid var(--violet); }
+  .side.owners { border-top: 3px solid var(--cyan); }
+  .side h3 { font-family: var(--display); font-weight: 600; font-size: 1.3rem; margin: 0 0 0.6rem; }
+  .side p { color: #C8CDF0; margin: 0 0 1.25rem; }
+
+  /* FAQ */
+  details { border-bottom: 1px solid var(--line); padding: 1rem 0; max-width: 46rem; }
+  summary { cursor: pointer; font-weight: 600; list-style: none; display: flex; justify-content: space-between; gap: 1rem; }
+  summary::-webkit-details-marker { display: none; }
+  summary::after { content: "+"; font-family: var(--mono); color: var(--volt); }
+  details[open] summary::after { content: "\2212"; }
+  details p { color: #C8CDF0; margin: 0.6rem 0 0; }
+
+
+  /* Engineering */
+  .arch { display: grid; grid-template-columns: repeat(2, 1fr); gap: 1.25rem; margin-bottom: 2rem; }
+  .card { background: var(--deep); border: 1px solid var(--line); border-radius: 18px; padding: 1.5rem; }
+  .card h3 { font-size: 1.05rem; margin: 0 0 0.5rem; }
+  .card p { color: #C8CDF0; margin: 0; font-size: 0.97rem; }
+  .card code, .tag { font: 500 0.82rem var(--mono); color: var(--cyan); }
+  .doclinks { display: flex; flex-wrap: wrap; gap: 0.75rem; }
+
+  /* Demo access */
+  .demo { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 2.5rem; align-items: start; }
+  .demo ol { margin: 0; padding-left: 1.2rem; color: #C8CDF0; }
+  .demo ol li { margin-bottom: 0.5rem; }
+  form.req { background: var(--deep); border: 1px solid var(--line); border-radius: 18px; padding: 1.5rem; display: grid; gap: 1rem; }
+  .field { display: grid; gap: 0.35rem; }
+  .field label { font-size: 0.9rem; color: var(--muted); }
+  .field input, .field textarea { font: 400 1rem var(--body); color: var(--text); background: var(--night); border: 1px solid var(--line); border-radius: 10px; padding: 0.7rem 0.85rem; }
+  .field textarea { min-height: 5.5rem; resize: vertical; }
+  .field input:focus-visible, .field textarea:focus-visible { outline: 2px solid var(--volt); outline-offset: 1px; }
+  .hp { position: absolute; left: -9999px; width: 1px; height: 1px; overflow: hidden; }
+  .status { border-radius: 12px; padding: 1rem 1.1rem; background: var(--panel); }
+  .status b { font-family: var(--mono); font-weight: 500; }
+  .status.pending b { color: var(--violet); }
+  .status.approved b { color: var(--cyan); }
+  .status.rejected b, .status.error b { color: #FF8FA3; }
+  .status p { margin: 0.35rem 0 0; color: #C8CDF0; }
+  .btn[disabled] { opacity: 0.6; cursor: wait; }
+
+  footer { border-top: 1px solid var(--line); padding: 2rem 0 3rem; color: var(--muted); font-size: 0.92rem; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 1rem; }
+
+  @media (max-width: 56rem) {
+    .hero { grid-template-columns: 1fr; padding-top: 2rem; gap: 2rem; }
+    .steps, .fit, .sides, .arch, .demo { grid-template-columns: 1fr; }
+    .top nav a:not(.keep) { display: none; }
+    .log li { grid-template-columns: 1fr; gap: 0.2rem; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <a class="mark" href="index.html">
+      <img src="mark.png" alt="" height="40">
+      <span class="div" aria-hidden="true"></span>
+      <span><b>Relay</b><span class="light">Compute</span></span>
+    </a>
+    <nav aria-label="Sections">
+      <a class="keep" href="architecture.html" aria-current="page" style="color:var(--text)">Architecture</a>
+      <a href="index.html#how">How it works</a>
+      <a href="index.html#workloads">Workloads</a>
+      <a href="index.html#progress">Progress</a>
+      <a href="index.html#demo">Live demo</a>
+      <a href="index.html#join">Join</a>
+    </nav>
+  </header>
+
+  <main>
+    <section id="engineering" aria-labelledby="eng-title" style="border-top:0;padding-top:2.5rem">
+      <h1 id="eng-title">Under the hood</h1>
+      <p class="sec-lede">A Rust node agent on each machine, a coordinator in the cloud, and one persistent connection between them. The full design, with the trade-offs and what we tried first, is in the design doc.</p>
+      <div class="arch">
+        <div class="card">
+          <h3>Rust node agent <span class="tag">relay-node-agent</span></h3>
+          <p>Built as actors that talk by message passing: GPU telemetry, node state, enforcement and sandbox. Runs on Windows with NVIDIA RTX cards and on Apple Silicon.</p>
+        </div>
+        <div class="card">
+          <h3>Node-initiated gRPC <span class="tag">relay-proto</span></h3>
+          <p>Each node dials out and keeps one long-lived gRPC stream with heartbeats and automatic reconnect, so machines behind home NAT never open an inbound port.</p>
+        </div>
+        <div class="card">
+          <h3>Coordinator on AWS</h3>
+          <p>A Python/FastAPI coordinator on EC2 takes job submissions, matches them to free nodes with enough GPU memory and assigns them over gRPC. Checkpoints go through the agent to S3, never to the owner's disk.</p>
+        </div>
+        <div class="card">
+          <h3>Lock windows without driver support</h3>
+          <p>Consumer GPUs don't support NVML exclusive compute mode, so the agent enforces reserved windows in software: it stops competing GPU processes and records violations in a per-node reliability score.</p>
+        </div>
+      </div>
+      <div class="doclinks">
+        <a class="btn primary" href="https://drive.google.com/drive/folders/1KrjAIGF_gxBfF2NOE_RkVgkC0HjSw6eL?usp=sharing" target="_blank" rel="noopener">Read the design doc</a>
+        <a class="btn ghost" href="index.html#demo">See it running</a>
+      </div>
+    </section>
+
+  </main>
+
+  <footer>
+    <span>Relay Compute, Bengaluru. Building decentralized compute on idle computers.</span>
+    <span><a href="https://www.linkedin.com/company/relay-compute/">LinkedIn</a> &nbsp;/&nbsp; Built by <a href="https://shreyas-bk24.github.io">Shreyas BK</a></span>
+  </footer>
+</div>
+
+</body>
+</html>
