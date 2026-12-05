@@ -49,6 +49,18 @@ Set `InstanceId` (e.g. `i-0abc...`) and the demo server only runs while someone 
 
 This needs an **Elastic IP** on the instance so the demo address doesn't change, and your app must start on boot. After setting `InstanceId`, open the `/telegram/setup` link once more so the bot also receives commands.
 
+## Your own machines (trusted, always allowed)
+
+Your home and mobile IPs change, so instead of fixed rules each machine gets a name and a private link:
+
+1. In Telegram, send `/demo link home-pc`. The bot replies with that machine's link.
+2. Open the link **on that machine** and bookmark it. Its current IP is allowed on the `OwnerPorts` (default `8000,50051`), labelled `relay-owner home-pc`.
+3. When your IP changes and the demo stops loading, open the bookmark again. The new IP replaces the old one, and Telegram tells you.
+
+Headless GPU node: the bot also gives a `curl` line. Run it at boot and every 15 minutes (cron or a systemd timer).
+
+Other commands: `/demo machines` lists them, and `/demo forget home-pc` removes one; its link stops working for good. Visitor cleanup never removes an owner rule, even when a visitor shares your IP. Add `22` to `OwnerPorts` if you want SSH too.
+
 ## Deploy
 
 ```bash

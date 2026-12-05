@@ -330,3 +330,77 @@ def test_telegram_demo_commands(inst):
     assert _state(ec2, iid) == "stopped"
     calls.clear(); _cmd(app, "/demo on", user="999")  # stranger
     assert not calls and _state(ec2, iid) == "stopped"
+
+
+def _all_rules(ec2, sg):
+    perms = ec2.describe_security_groups(GroupIds=[sg])["SecurityGroups"][0]["IpPermissions"]
+    return sorted((p["FromPort"], r["CidrIp"], r.get("Description", "")) for p in perms for r in p.get("IpRanges", []))
+
+
+@pytest.fixture
+def owner(tg, monkeypatch):
+    app, ec2, sg, calls, sent = tg
+    monkeypatch.setattr(app, "OWNER_PORTS", [8000, 50051])
+    monkeypatch.setattr(app, "PORTS", [8000])
+    app.handler(_evt("GET /telegram/setup", qs={"key": "s3cret"}), None)  # stores the API base
+    return app, ec2, sg, calls, sent
+
+
+def _link_for(app, calls, name):
+    calls.clear(); _cmd(app, f"/demo link {name}")
+    text = [p for m, p in calls if m == "sendMessage"][-1]["text"]
+    url = re.search(r"https://\S+/owner/allow\?\S+", text).group(0).rstrip("'")
+    return dict(urllib.parse.parse_qsl(urllib.parse.urlparse(url).query))
+
+
+def _open(app, q, ip):
+    return app.handler(_evt("GET /owner/allow", ip=ip, qs=q), None)
+
+
+def test_owner_machine_link_swaps_ip(owner):
+    app, ec2, sg, calls, sent = owner
+    q = _link_for(app, calls, "home-pc")
+    assert "home pc" not in q["device"] and q["device"] == "home-pc"
+    r = _open(app, q, "122.172.84.155")
+    assert r["statusCode"] == 200 and "home-pc is allowed" in r["body"]
+    assert _all_rules(ec2, sg) == [(8000, "122.172.84.155/32", "relay-owner home-pc"), (50051, "122.172.84.155/32", "relay-owner home-pc")]
+    calls.clear()
+    _open(app, q, "122.172.90.12")  # ISP changed the IP
+    assert _all_rules(ec2, sg) == [(8000, "122.172.90.12/32", "relay-owner home-pc"), (50051, "122.172.90.12/32", "relay-owner home-pc")]
+    assert any("was 122.172.84.155" in p.get("text", "") for m, p in calls)
+    # wrong token / unknown device
+    assert _open(app, {"device": "home-pc", "t": "x" * 32}, "1.2.3.4")["statusCode"] == 404
+    assert _open(app, {"device": "nope", "t": q["t"]}, "1.2.3.4")["statusCode"] == 404
+
+
+def test_owner_rule_survives_visitor_expiry_on_same_ip(owner, monkeypatch):
+    app, ec2, sg, calls, sent = owner
+    q = _link_for(app, calls, "home-pc")
+    _open(app, q, "203.0.113.7")  # same IP the visitor test helper uses
+    rid = json.loads(app.handler(_evt("POST /requests", body=json.dumps({"name": "v", "email": "v@v.co"})), None)["body"])["id"]
+    _tap(app, f"a:{rid}")
+    monkeypatch.setattr(app, "_now", lambda: 10**12)
+    app.handler({"source": "aws.events"}, None)
+    rules = _all_rules(ec2, sg)
+    assert (8000, "203.0.113.7/32", "relay-owner home-pc") in rules or any(r[0] == 8000 and r[1] == "203.0.113.7/32" for r in rules)
+    assert any(r[0] == 50051 for r in rules)
+
+
+def test_forget_and_old_link_dies(owner):
+    app, ec2, sg, calls, sent = owner
+    q = _link_for(app, calls, "laptop")
+    _open(app, q, "198.51.100.20")
+    calls.clear(); _cmd(app, "/demo machines")
+    assert "laptop: 198.51.100.20" in calls[-1][1]["text"]
+    _cmd(app, "/demo forget laptop")
+    assert _all_rules(ec2, sg) == []
+    assert _open(app, q, "198.51.100.20")["statusCode"] == 404
+    q2 = _link_for(app, calls, "laptop")  # re-adding gives a new link; the old one stays dead
+    assert q2["t"] != q["t"] and _open(app, q, "198.51.100.20")["statusCode"] == 404
+    assert _open(app, q2, "198.51.100.20")["statusCode"] == 200
+
+
+def test_owner_commands_only_from_owner(owner):
+    app, ec2, sg, calls, sent = owner
+    calls.clear(); _cmd(app, "/demo link evil", user="999")
+    assert not calls

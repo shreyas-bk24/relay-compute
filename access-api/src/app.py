@@ -24,12 +24,13 @@ import urllib.request
 from datetime import datetime, timezone
 
 import boto3
-from boto3.dynamodb.conditions import Key
+from boto3.dynamodb.conditions import Attr, Key
 from botocore.exceptions import ClientError
 
 TABLE = os.environ["TABLE_NAME"]
 SG_ID = os.environ["SECURITY_GROUP_ID"]
 PORTS = [int(p) for p in os.environ.get("DEMO_PORTS", "80").split(",") if p.strip()]
+OWNER_PORTS = [int(p) for p in os.environ.get("OWNER_PORTS", "8000,50051").split(",") if p.strip()]
 OWNER_EMAIL = os.environ["OWNER_EMAIL"]
 SENDER_EMAIL = os.environ.get("SENDER_EMAIL") or OWNER_EMAIL
 SENDER_NAME = os.environ.get("SENDER_NAME", "Relay Compute")
@@ -40,7 +41,9 @@ DEMO_API_KEY = os.environ.get("DEMO_API_KEY", "")
 ACCESS_HOURS = int(os.environ.get("ACCESS_HOURS", "48"))
 INSTANCE_ID = os.environ.get("INSTANCE_ID", "")  # empty = don't manage the instance
 BOOT_GRACE = int(os.environ.get("BOOT_GRACE_SECONDS", "120"))  # time for the app to come up after boot
-INSTANCE_KEY = "__instance__"  # DynamoDB marker: did this API start the instance?
+INSTANCE_KEY = "__instance__"
+OWNER_PREFIX = "owner#"  # DynamoDB items for your own machines
+DEVICE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")  # DynamoDB marker: did this API start the instance?
 ALLOWED_ORIGIN = os.environ.get("ALLOWED_ORIGIN", "*")
 TG_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TG_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
@@ -142,8 +145,27 @@ def _grant(ip, req_id, until):
                 raise
 
 
-def _revoke(ip):
-    for port in PORTS:
+def _rules(ip, ports, description):
+    perms = []
+    for port in ports:
+        rule = _ip_rule(ip)
+        for rng in rule.get("IpRanges", []) + rule.get("Ipv6Ranges", []):
+            rng["Description"] = description[:255]
+        perms.append({"IpProtocol": "tcp", "FromPort": port, "ToPort": port, **rule})
+    return perms
+
+
+def _grant_ports(ip, ports, description):
+    for perm in _rules(ip, ports, description):
+        try:
+            _ec2.authorize_security_group_ingress(GroupId=SG_ID, IpPermissions=[perm])
+        except ClientError as e:
+            if e.response["Error"]["Code"] != "InvalidPermission.Duplicate":
+                raise
+
+
+def _revoke_ports(ip, ports):
+    for port in ports:
         perm = {"IpProtocol": "tcp", "FromPort": port, "ToPort": port, **_ip_rule(ip)}
         for rng in perm.get("IpRanges", []) + perm.get("Ipv6Ranges", []):
             rng.pop("Description", None)
@@ -152,6 +174,34 @@ def _revoke(ip):
         except ClientError as e:
             if e.response["Error"]["Code"] != "InvalidPermission.NotFound":
                 raise
+
+
+def _owner_devices():
+    items = []
+    kwargs = {"FilterExpression": Attr("id").begins_with(OWNER_PREFIX)}
+    while True:
+        resp = _ddb.scan(**kwargs)
+        items += resp.get("Items", [])
+        if "LastEvaluatedKey" not in resp:
+            return items
+        kwargs["ExclusiveStartKey"] = resp["LastEvaluatedKey"]
+
+
+def _ports_still_needed(ip, skip_visitor_id=None, skip_device=None):
+    """Ports that must stay open for this IP because another visitor or owner device uses it."""
+    keep = set()
+    for d in _owner_devices():
+        if d.get("owner_ip") == ip and d["id"] != skip_device:
+            keep.update(OWNER_PORTS)
+    for v in _ddb.query(IndexName="by_ip", KeyConditionExpression=Key("ip").eq(ip)).get("Items", []):
+        if v["id"] != skip_visitor_id and v["status"] == "approved" and int(v.get("expires_at", 0)) > _now():
+            keep.update(PORTS)
+    return keep
+
+
+def _revoke(ip, visitor_id=None):
+    keep = _ports_still_needed(ip, skip_visitor_id=visitor_id)
+    _revoke_ports(ip, [p for p in PORTS if p not in keep])
 
 
 def _from():
@@ -595,7 +645,7 @@ def expire_access():
     revoked = 0
     for item in resp.get("Items", []):
         if int(item.get("expires_at", 0)) <= now:
-            _revoke(item["ip"])
+            _revoke(item["ip"], visitor_id=item["id"])
             _ddb.update_item(
                 Key={"id": item["id"]},
                 UpdateExpression="SET #s = :e",
@@ -609,6 +659,92 @@ def expire_access():
     return {"revoked": revoked, "stopped": stopped}
 
 
+def _device_token(device, ver):
+    return hmac.new(TG_SECRET.encode(), f"owner:{device}:{ver}".encode(), hashlib.sha256).hexdigest()[:32]
+
+
+def _device_link(base, device, ver):
+    return f"{base}/owner/allow?device={device}&t={_device_token(device, ver)}"
+
+
+def _api_base():
+    item = _ddb.get_item(Key={"id": "__api__"}).get("Item")
+    return item["base"] if item else ""
+
+
+def owner_allow(event):
+    """A trusted machine opens its private link: its current IP replaces its previous one on the allowlist."""
+    q = event.get("queryStringParameters") or {}
+    device, token = (q.get("device") or "").lower(), q.get("t") or ""
+    if not TG_SECRET or not DEVICE_RE.match(device):
+        return _html(404, "<h1>Link not valid</h1>")
+    rec = _ddb.get_item(Key={"id": OWNER_PREFIX + device}).get("Item")
+    if not rec or rec.get("forgotten") or not hmac.compare_digest(token, _device_token(device, int(rec["ver"]))):
+        return _html(404, "<h1>Link not valid</h1>")
+    try:
+        ip = _source_ip(event)
+    except ValueError:
+        return _html(400, "<h1>Couldn't read your IP</h1>")
+    old = rec.get("owner_ip") or ""
+    _grant_ports(ip, OWNER_PORTS, f"relay-owner {device}")
+    if old and old != ip:
+        keep = _ports_still_needed(old, skip_device=OWNER_PREFIX + device)
+        _revoke_ports(old, [p for p in OWNER_PORTS if p not in keep])
+    _ddb.update_item(Key={"id": rec["id"]}, UpdateExpression="SET owner_ip = :i, updated_at = :u",
+                     ExpressionAttributeValues={":i": ip, ":u": _now()})
+    if old != ip:
+        _tg("sendMessage", {"chat_id": TG_CHAT_ID, "text": f"{device} is now allowed from {ip}" + (f" (was {old})" if old else "")
+                            + ". If you didn't do this, send /demo forget " + device + "."})
+    ports = ", ".join(map(str, OWNER_PORTS))
+    if "text/html" not in (event.get("headers") or {}).get("accept", "text/html"):  # curl from a headless node
+        return _json(200, {"device": device, "ip": ip, "ports": OWNER_PORTS, "changed": old != ip})
+    return _html(200, f"<h1>{html.escape(device)} is allowed</h1><p>From <b>{html.escape(ip)}</b> on ports {ports}"
+                      + (f", replacing {html.escape(old)}" if old and old != ip else "")
+                      + ".</p><p>Bookmark this page. If the demo stops loading after your IP changes, open it again.</p>")
+
+
+def _owner_command(parts, reply):
+    """/demo link NAME | /demo machines | /demo forget NAME"""
+    cmd = parts[1] if len(parts) > 1 else ""
+    if cmd == "machines":
+        devices = sorted((d for d in _owner_devices() if not d.get("forgotten")), key=lambda d: d["id"])
+        if not devices:
+            reply("No trusted machines yet. Add one with /demo link home-pc")
+        else:
+            reply("Trusted machines (ports " + ", ".join(map(str, OWNER_PORTS)) + "):\n" + "\n".join(
+                f"• {d['id'][len(OWNER_PREFIX):]}: {d.get('owner_ip') or 'link not opened yet'}"
+                + (f" (updated {_iso(int(d['updated_at']))})" if d.get("updated_at") else "") for d in devices))
+        return
+    name = parts[2] if len(parts) > 2 else ""
+    if not DEVICE_RE.match(name):
+        reply("Give the machine a short name: letters, digits and dashes, e.g. /demo " + cmd + " home-pc")
+        return
+    key = OWNER_PREFIX + name
+    rec = _ddb.get_item(Key={"id": key}).get("Item")
+    if cmd == "link":
+        api_base = _api_base()
+        if not api_base:
+            reply("Open the /telegram/setup link once more first, so I know this API's address.")
+            return
+        if not rec or rec.get("forgotten"):
+            ver = int(rec["ver"]) + 1 if rec else 1  # a forgotten machine's old link never works again
+            rec = {"id": key, "ver": ver, "created_at": _now()}
+            _ddb.put_item(Item=rec)
+        reply(f"Private link for {name}. Open it on that machine and bookmark it; open it again whenever its IP "
+              f"changes. Don't share it.\n\n{_device_link(api_base, name, int(rec['ver']))}\n\n"
+              f"Headless node? Run this at boot and every 15 minutes:\ncurl -fsS -H 'Accept: application/json' '"
+              f"{_device_link(api_base, name, int(rec['ver']))}'")
+    elif cmd == "forget":
+        if not rec or rec.get("forgotten"):
+            reply(f"There's no trusted machine called {name}.")
+            return
+        if rec.get("owner_ip"):
+            keep = _ports_still_needed(rec["owner_ip"], skip_device=key)
+            _revoke_ports(rec["owner_ip"], [p for p in OWNER_PORTS if p not in keep])
+        _ddb.put_item(Item={"id": key, "ver": int(rec["ver"]), "forgotten": True})
+        reply(f"Removed {name}" + (f" ({rec['owner_ip']})" if rec.get("owner_ip") else "") + ". Its link no longer works.")
+
+
 def _tg_command(msg):
     """/demo on | off | status, from the owner only."""
     if str((msg.get("from") or {}).get("id", "")) != str(TG_CHAT_ID) or str((msg.get("chat") or {}).get("id", "")) != str(TG_CHAT_ID):
@@ -616,10 +752,15 @@ def _tg_command(msg):
     text = (msg.get("text") or "").strip().lower()
     if not text.startswith("/demo"):
         return _json(200, {})
-    arg = text.split()[1] if len(text.split()) > 1 else "status"
+    parts = text.split()
+    arg = parts[1] if len(parts) > 1 else "status"
 
     def reply(t):
         _tg("sendMessage", {"chat_id": TG_CHAT_ID, "text": t})
+
+    if arg in ("link", "machines", "forget"):
+        _owner_command(parts, reply)
+        return _json(200, {})
 
     if not INSTANCE_ID:
         reply("Instance control isn't set up (InstanceId is empty).")
@@ -645,7 +786,8 @@ def _tg_command(msg):
         marker = _ddb.get_item(Key={"id": INSTANCE_KEY}).get("Item") or {}
         auto = "will auto-stop when access ends" if marker.get("started_by_api") else "won't auto-stop (started by hand)"
         names = ", ".join(i["name"] for i in active) or "nobody"
-        reply(f"Demo instance: {state}" + (f", {auto}" if state == "running" else "") + f"\nActive access: {names}")
+        reply(f"Demo instance: {state}" + (f", {auto}" if state == "running" else "") + f"\nActive access: {names}"
+              "\n\nCommands: /demo on, /demo off, /demo link NAME, /demo machines, /demo forget NAME")
     return _json(200, {})
 
 
@@ -654,6 +796,7 @@ def telegram_setup(event):
     q = event.get("queryStringParameters") or {}
     if not TG_TOKEN or not TG_SECRET or not hmac.compare_digest(q.get("key", ""), TG_SECRET):
         return _json(403, {"error": "forbidden"})
+    _ddb.put_item(Item={"id": "__api__", "base": _base_url(event)})
     ok = _tg("setWebhook", {"url": _base_url(event) + "/telegram", "secret_token": TG_SECRET,
                             "allowed_updates": ["callback_query", "message"]})
     _tg("sendMessage", {"chat_id": TG_CHAT_ID, "text": "Relay demo alerts are connected. New requests will show up here."})
@@ -676,4 +819,6 @@ def handler(event, context):
         return telegram_webhook(event)
     if route == "GET /telegram/setup":
         return telegram_setup(event)
+    if route == "GET /owner/allow":
+        return owner_allow(event)
     return _json(404, {"error": "not_found"})

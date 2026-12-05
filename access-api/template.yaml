@@ -14,6 +14,10 @@ Parameters:
     Type: String
     Default: "80"
     Description: Comma-separated TCP ports to open for approved visitors (e.g. "80" or "80,8000")
+  OwnerPorts:
+    Type: String
+    Default: "8000,50051"
+    Description: Ports opened for your trusted machines (/demo link). Add 22 for SSH
   OwnerEmail:
     Type: String
     Description: Where approval emails go (must be verified in SES)
@@ -112,6 +116,7 @@ Resources:
           TABLE_NAME: !Ref Requests
           SECURITY_GROUP_ID: !Ref SecurityGroupId
           DEMO_PORTS: !Ref DemoPorts
+          OWNER_PORTS: !Ref OwnerPorts
           OWNER_EMAIL: !Ref OwnerEmail
           SENDER_EMAIL: !Ref SenderEmail
           SENDER_NAME: !Ref SenderName
@@ -156,6 +161,9 @@ Resources:
         TelegramWebhook:
           Type: HttpApi
           Properties: { ApiId: !Ref Api, Method: POST, Path: /telegram }
+        OwnerAllow:
+          Type: HttpApi
+          Properties: { ApiId: !Ref Api, Method: GET, Path: /owner/allow }
         TelegramSetup:
           Type: HttpApi
           Properties: { ApiId: !Ref Api, Method: GET, Path: /telegram/setup }
