@@ -38,6 +38,9 @@ SITE_URL = os.environ.get("SITE_URL", "https://shreyas-bk24.github.io/relay-comp
 DEMO_URL = os.environ.get("DEMO_URL", "")
 DEMO_API_KEY = os.environ.get("DEMO_API_KEY", "")
 ACCESS_HOURS = int(os.environ.get("ACCESS_HOURS", "48"))
+INSTANCE_ID = os.environ.get("INSTANCE_ID", "")  # empty = don't manage the instance
+BOOT_GRACE = int(os.environ.get("BOOT_GRACE_SECONDS", "120"))  # time for the app to come up after boot
+INSTANCE_KEY = "__instance__"  # DynamoDB marker: did this API start the instance?
 ALLOWED_ORIGIN = os.environ.get("ALLOWED_ORIGIN", "*")
 TG_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TG_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
@@ -174,6 +177,72 @@ def _notify_visitor(item, subject, text):
         return False
 
 
+def _instance():
+    """(state, launch_ts) of the demo instance, or (None, 0) if not managed or not found."""
+    if not INSTANCE_ID:
+        return None, 0
+    try:
+        inst = _ec2.describe_instances(InstanceIds=[INSTANCE_ID])["Reservations"][0]["Instances"][0]
+    except (ClientError, IndexError, KeyError) as e:
+        log.warning("describe instance failed: %s", e)
+        return None, 0
+    launch = inst.get("LaunchTime")
+    return inst["State"]["Name"], int(launch.timestamp()) if launch else 0
+
+
+def _demo_ready():
+    """True if the demo should be reachable now; False if it's off or still booting. None = not managed."""
+    state, launched = _instance()
+    if state is None:
+        return None
+    return state == "running" and _now() - launched >= BOOT_GRACE
+
+
+def _start_instance(reason):
+    """Start the instance if it's stopped. Returns 'started', 'running', 'starting' or None."""
+    state, _ = _instance()
+    if state is None:
+        return None
+    if state == "running":
+        return "running"
+    if state in ("pending",):
+        return "starting"
+    if state == "stopping":
+        # Can't start while stopping; the next status poll or approval will retry.
+        return "starting"
+    try:
+        _ec2.start_instances(InstanceIds=[INSTANCE_ID])
+    except ClientError as e:
+        log.error("start instance failed: %s", e)
+        return None
+    _ddb.put_item(Item={"id": INSTANCE_KEY, "started_by_api": True, "started_at": _now(), "reason": reason})
+    return "started"
+
+
+def _stop_instance_if_ours():
+    """Stop the instance only if this API started it and nobody has access any more."""
+    if not INSTANCE_ID:
+        return False
+    marker = _ddb.get_item(Key={"id": INSTANCE_KEY}).get("Item")
+    if not marker or not marker.get("started_by_api"):
+        return False  # started by hand: leave it alone
+    active = [i for i in _ddb.query(IndexName="by_status", KeyConditionExpression=Key("status").eq("approved")).get("Items", [])
+              if int(i.get("expires_at", 0)) > _now()]
+    if active:
+        return False
+    state, _ = _instance()
+    if state not in ("running", "pending"):
+        _ddb.delete_item(Key={"id": INSTANCE_KEY})
+        return False
+    try:
+        _ec2.stop_instances(InstanceIds=[INSTANCE_ID])
+    except ClientError as e:
+        log.error("stop instance failed: %s", e)
+        return False
+    _ddb.delete_item(Key={"id": INSTANCE_KEY})
+    return True
+
+
 def _first(name):
     return (name.split() or ["there"])[0]
 
@@ -275,7 +344,14 @@ def get_status(event, req_id):
         status = "expired"
     body = {"id": req_id, "status": status}
     if status == "approved":
-        body["demo_url"] = DEMO_URL
+        ready = _demo_ready()
+        if ready is False:
+            state, _ = _instance()
+            if state == "stopped":  # e.g. stopped by hand after approval: bring it back
+                _start_instance("visitor waiting")
+            body["starting"] = True
+        else:
+            body["demo_url"] = DEMO_URL
         body["expires_at"] = _iso(int(item["expires_at"]))
     return _json(200, body)
 
@@ -345,11 +421,15 @@ def _approve(item):
             ExpressionAttributeValues={":p": "pending", ":h": item.get("token_hash", "")},
         )
         raise
+    started = _start_instance(f"approved {item['name']}")
+    if started == "started":
+        _tg("sendMessage", {"chat_id": TG_CHAT_ID, "text": f"Demo instance starting for {item['name']} (about 2 minutes)."})
     emailed = _notify_visitor(
         item,
         "Your Relay demo access is approved",
         f"Hi {_first(item['name'])},\n\nYour access to the Relay Compute live demo is approved.\n\n"
         f"Demo: {DEMO_URL}\n"
+        + ("(It's starting up now. Give it about 2 minutes before opening.)\n" if started in ("started", "starting") else "")
         + (f"API key: {DEMO_API_KEY}\n(paste it into the X-API-Key box at the top of the demo)\n" if DEMO_API_KEY else "")
         + f"Open until: {_iso(until)}\n\n"
         f"New to it? Here's how to use the demo: {SITE_URL.rstrip('/')}/how-to-use.html\n\n"
@@ -473,6 +553,9 @@ def telegram_webhook(event):
         update = json.loads(_body(event) or "{}")
     except json.JSONDecodeError:
         return _json(200, {})
+    msg = update.get("message")
+    if msg and not update.get("callback_query"):
+        return _tg_command(msg)
     cq = update.get("callback_query")
     if not cq:
         return _json(200, {})
@@ -520,7 +603,50 @@ def expire_access():
                 ExpressionAttributeValues={":e": "expired"},
             )
             revoked += 1
-    return {"revoked": revoked}
+    stopped = _stop_instance_if_ours()
+    if stopped:
+        _tg("sendMessage", {"chat_id": TG_CHAT_ID, "text": "No one has demo access now, so I stopped the demo instance."})
+    return {"revoked": revoked, "stopped": stopped}
+
+
+def _tg_command(msg):
+    """/demo on | off | status, from the owner only."""
+    if str((msg.get("from") or {}).get("id", "")) != str(TG_CHAT_ID) or str((msg.get("chat") or {}).get("id", "")) != str(TG_CHAT_ID):
+        return _json(200, {})
+    text = (msg.get("text") or "").strip().lower()
+    if not text.startswith("/demo"):
+        return _json(200, {})
+    arg = text.split()[1] if len(text.split()) > 1 else "status"
+
+    def reply(t):
+        _tg("sendMessage", {"chat_id": TG_CHAT_ID, "text": t})
+
+    if not INSTANCE_ID:
+        reply("Instance control isn't set up (InstanceId is empty).")
+        return _json(200, {})
+    if arg == "on":
+        r = _start_instance("telegram /demo on")
+        # Started by hand from Telegram: don't auto-stop it.
+        if r == "started":
+            _ddb.put_item(Item={"id": INSTANCE_KEY, "started_by_api": False, "started_at": _now()})
+        reply({"started": "Starting the demo instance (about 2 minutes).", "running": "It's already running.",
+               "starting": "It's already starting."}.get(r, "Couldn't start it, check the logs."))
+    elif arg == "off":
+        try:
+            _ec2.stop_instances(InstanceIds=[INSTANCE_ID])
+            _ddb.delete_item(Key={"id": INSTANCE_KEY})
+            reply("Stopping the demo instance. Approved visitors' pages will show 'starting' and bring it back on.")
+        except ClientError as e:
+            reply("Couldn't stop it: " + e.response["Error"].get("Code", "error"))
+    else:
+        state, launched = _instance()
+        active = [i for i in _ddb.query(IndexName="by_status", KeyConditionExpression=Key("status").eq("approved")).get("Items", [])
+                  if int(i.get("expires_at", 0)) > _now()]
+        marker = _ddb.get_item(Key={"id": INSTANCE_KEY}).get("Item") or {}
+        auto = "will auto-stop when access ends" if marker.get("started_by_api") else "won't auto-stop (started by hand)"
+        names = ", ".join(i["name"] for i in active) or "nobody"
+        reply(f"Demo instance: {state}" + (f", {auto}" if state == "running" else "") + f"\nActive access: {names}")
+    return _json(200, {})
 
 
 def telegram_setup(event):
@@ -529,7 +655,7 @@ def telegram_setup(event):
     if not TG_TOKEN or not TG_SECRET or not hmac.compare_digest(q.get("key", ""), TG_SECRET):
         return _json(403, {"error": "forbidden"})
     ok = _tg("setWebhook", {"url": _base_url(event) + "/telegram", "secret_token": TG_SECRET,
-                            "allowed_updates": ["callback_query"]})
+                            "allowed_updates": ["callback_query", "message"]})
     _tg("sendMessage", {"chat_id": TG_CHAT_ID, "text": "Relay demo alerts are connected. New requests will show up here."})
     return _json(200, {"webhook_set": bool(ok)})
 

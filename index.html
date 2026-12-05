@@ -534,6 +534,11 @@
       form.querySelectorAll("input, textarea, button").forEach(function (el) { el.disabled = true; });
       return true;
     }
+    if (d.status === "approved" && d.starting) {
+      show("approved", "Approved, starting the demo", "The demo server is booting. This takes about 2 minutes; the link appears here when it's ready.");
+      form.querySelectorAll("input, textarea, button").forEach(function (el) { el.disabled = true; });
+      return true;
+    }
     if (d.status === "approved") {
       show("approved", "Approved", "The demo is open to your network until " + d.expires_at + ".", d.demo_url);
       form.querySelectorAll("input, textarea, button").forEach(function (el) { el.disabled = true; });

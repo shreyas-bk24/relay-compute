@@ -94,9 +94,9 @@ def test_full_flow(env, monkeypatch):
     assert app.handler(_evt("POST /review", body=body), None)["statusCode"] == 404
 
     # cleanup only removes expired access
-    assert app.handler({"source": "aws.events"}, None) == {"revoked": 0}
+    assert app.handler({"source": "aws.events"}, None)["revoked"] == 0
     monkeypatch.setattr(app, "_now", lambda: 10**12)
-    assert app.handler({"source": "aws.events"}, None) == {"revoked": 1}
+    assert app.handler({"source": "aws.events"}, None)["revoked"] == 1
     assert _cidrs(ec2, sg) == []
 
 
@@ -263,3 +263,70 @@ def test_autofilled_website_field_is_ignored(env, monkeypatch):
     sent = _token_from_email(app, monkeypatch)
     r = app.handler(_evt("POST /requests", body=json.dumps({"name": "a", "email": "a@a.co", "website": "https://me.dev"})), None)
     assert r["statusCode"] == 201 and "Message" in sent
+
+
+@pytest.fixture
+def inst(env, monkeypatch):
+    app, ec2, sg = env
+    ami = ec2.describe_images()["Images"][0]["ImageId"]
+    iid = ec2.run_instances(ImageId=ami, MinCount=1, MaxCount=1)["Instances"][0]["InstanceId"]
+    ec2.stop_instances(InstanceIds=[iid])
+    monkeypatch.setattr(app, "INSTANCE_ID", iid)
+    monkeypatch.setattr(app, "BOOT_GRACE", 0)
+    monkeypatch.setattr(app, "TG_TOKEN", "t"); monkeypatch.setattr(app, "TG_CHAT_ID", "555"); monkeypatch.setattr(app, "TG_SECRET", "s3cret")
+    calls = []
+    monkeypatch.setattr(app, "_tg", lambda m, p: calls.append((m, p)) or ({"message_id": 1} if m == "sendMessage" else True))
+    sent = _token_from_email(app, monkeypatch)
+    return app, ec2, sg, iid, calls, sent
+
+
+def _state(ec2, iid):
+    return ec2.describe_instances(InstanceIds=[iid])["Reservations"][0]["Instances"][0]["State"]["Name"]
+
+
+def test_approve_starts_and_expiry_stops(inst, monkeypatch):
+    app, ec2, sg, iid, calls, sent = inst
+    r = json.loads(app.handler(_evt("POST /requests", body=json.dumps({"name": "Ravi", "email": "r@b.io"})), None)["body"])
+    _tap(app, f"a:{r['id']}")
+    assert _state(ec2, iid) == "running"
+    assert any("starting for Ravi" in p.get("text", "") for m, p in calls)
+    assert "starting up now" in sent["visitor"][-1]["Message"]["Body"]["Text"]["Data"]
+    st = json.loads(app.handler(_evt("GET /requests/{id}", path={"id": r["id"]}, qs={"k": r["key"]}), None)["body"])
+    assert st["status"] == "approved" and st["demo_url"]
+    # still booting -> starting, no link yet
+    monkeypatch.setattr(app, "BOOT_GRACE", 10**9)
+    st = json.loads(app.handler(_evt("GET /requests/{id}", path={"id": r["id"]}, qs={"k": r["key"]}), None)["body"])
+    assert st.get("starting") and "demo_url" not in st
+    # access expires -> instance stopped by cleanup
+    monkeypatch.setattr(app, "_now", lambda: 10**12)
+    out = app.handler({"source": "aws.events"}, None)
+    assert out == {"revoked": 1, "stopped": True} and _state(ec2, iid) == "stopped"
+
+
+def test_hand_started_instance_is_never_auto_stopped(inst, monkeypatch):
+    app, ec2, sg, iid, calls, sent = inst
+    ec2.start_instances(InstanceIds=[iid])  # owner started it from the console
+    r = json.loads(app.handler(_evt("POST /requests", body=json.dumps({"name": "a", "email": "a@a.co"})), None)["body"])
+    _tap(app, f"a:{r['id']}")
+    monkeypatch.setattr(app, "_now", lambda: 10**12)
+    assert app.handler({"source": "aws.events"}, None)["stopped"] is False
+    assert _state(ec2, iid) == "running"
+
+
+def _cmd(app, text, user="555"):
+    upd = {"message": {"text": text, "from": {"id": int(user)}, "chat": {"id": int(user)}}}
+    return app.handler({"routeKey": "POST /telegram", "headers": {"x-telegram-bot-api-secret-token": "s3cret"},
+                        "body": json.dumps(upd), "requestContext": {"http": {"sourceIp": "149.154.167.1"}}}, None)
+
+
+def test_telegram_demo_commands(inst):
+    app, ec2, sg, iid, calls, sent = inst
+    _cmd(app, "/demo on")
+    assert _state(ec2, iid) == "running"
+    assert app._ddb.get_item(Key={"id": "__instance__"})["Item"]["started_by_api"] is False  # won't auto-stop
+    calls.clear(); _cmd(app, "/demo")
+    assert "running" in calls[-1][1]["text"] and "won't auto-stop" in calls[-1][1]["text"]
+    _cmd(app, "/demo off")
+    assert _state(ec2, iid) == "stopped"
+    calls.clear(); _cmd(app, "/demo on", user="999")  # stranger
+    assert not calls and _state(ec2, iid) == "stopped"

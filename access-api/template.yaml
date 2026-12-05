@@ -6,6 +6,10 @@ Parameters:
   SecurityGroupId:
     Type: AWS::EC2::SecurityGroup::Id
     Description: Security group of the Relay demo EC2 instance
+  InstanceId:
+    Type: String
+    Default: ""
+    Description: Demo EC2 instance id (i-...). Set it to start the instance on approval and stop it when access ends. Empty = don't manage it
   DemoPorts:
     Type: String
     Default: "80"
@@ -118,6 +122,7 @@ Resources:
           TELEGRAM_WEBHOOK_SECRET: !Ref TelegramWebhookSecret
           DEMO_URL: !Ref DemoUrl
           DEMO_API_KEY: !Ref DemoApiKey
+          INSTANCE_ID: !Ref InstanceId
           ACCESS_HOURS: !Ref AccessHours
           ALLOWED_ORIGIN: !Ref AllowedOrigin
       Policies:
@@ -127,8 +132,11 @@ Resources:
               Action: [ec2:AuthorizeSecurityGroupIngress, ec2:RevokeSecurityGroupIngress]
               Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/${SecurityGroupId}
             - Effect: Allow
-              Action: [ses:SendEmail]
+              Action: [ses:SendEmail, ec2:DescribeInstances]
               Resource: "*"
+            - Effect: Allow
+              Action: [ec2:StartInstances, ec2:StopInstances]
+              Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${InstanceId}
       Events:
         Create:
           Type: HttpApi

@@ -39,6 +39,16 @@ If a visitor email fails (for example while SES is still in sandbox mode), the a
 
 The bot only accepts button taps from your user id, and Telegram's calls are checked against the secret.
 
+## Start and stop the instance automatically (optional)
+
+Set `InstanceId` (e.g. `i-0abc...`) and the demo server only runs while someone has access:
+
+- **Approve** a request and the instance starts if it's stopped. The visitor's page says "starting the demo" for about 2 minutes, then shows the link.
+- **When the last visitor's access expires,** the instance stops. This only happens if this API started it. If you started it yourself (console or `/demo on`), it's left running.
+- **Telegram:** `/demo on`, `/demo off`, and `/demo` for status and who has access.
+
+This needs an **Elastic IP** on the instance so the demo address doesn't change, and your app must start on boot. After setting `InstanceId`, open the `/telegram/setup` link once more so the bot also receives commands.
+
 ## Deploy
 
 ```bash
