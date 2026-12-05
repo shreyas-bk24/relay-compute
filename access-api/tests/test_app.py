@@ -238,3 +238,21 @@ def test_no_telegram_configured_is_fine(env, monkeypatch):
     app, ec2, sg = env
     _token_from_email(app, monkeypatch)
     assert app.handler(_evt("POST /requests", body=json.dumps({"name": "a", "email": "a@a.co"})), None)["statusCode"] == 201
+
+
+def test_status_key_works_when_ip_changes(env, monkeypatch):
+    app, ec2, sg = env
+    _token_from_email(app, monkeypatch)
+    r = json.loads(app.handler(_evt("POST /requests", ip="203.0.113.7", body=json.dumps({"name": "a", "email": "a@a.co"})), None)["body"])
+    assert r["key"]
+    # mobile network: next call comes from another IP
+    other = _evt("GET /requests/{id}", ip="198.51.100.50", path={"id": r["id"]}, qs={"k": r["key"]})
+    assert json.loads(app.handler(other, None)["body"])["status"] == "pending"
+    # wrong key from another IP: nothing
+    bad = _evt("GET /requests/{id}", ip="198.51.100.50", path={"id": r["id"]}, qs={"k": "nope"})
+    assert app.handler(bad, None)["statusCode"] == 404
+    # resubmitting from the same IP returns the same request with a fresh working key, and no new email
+    r2 = json.loads(app.handler(_evt("POST /requests", ip="203.0.113.7", body=json.dumps({"name": "a", "email": "a@a.co"})), None)["body"])
+    assert r2["id"] == r["id"] and r2["key"] != r["key"]
+    ok = _evt("GET /requests/{id}", ip="198.51.100.51", path={"id": r["id"]}, qs={"k": r2["key"]})
+    assert app.handler(ok, None)["statusCode"] == 200

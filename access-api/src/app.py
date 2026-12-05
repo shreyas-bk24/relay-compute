@@ -204,15 +204,19 @@ def create_request(event):
     ).get("Items", [])
     for item in existing:
         if item["status"] == "pending" or (item["status"] == "approved" and int(item.get("expires_at", 0)) > _now()):
-            return _json(200, {"id": item["id"], "status": item["status"]})
+            key = secrets.token_urlsafe(18)
+            _ddb.update_item(Key={"id": item["id"]}, UpdateExpression="SET status_key = :k",
+                             ExpressionAttributeValues={":k": _hash(key)})
+            return _json(200, {"id": item["id"], "status": item["status"], "key": key})
 
     req_id = secrets.token_urlsafe(12)
     token = secrets.token_urlsafe(24)
+    status_key = secrets.token_urlsafe(18)  # lets the visitor's browser check status even if their IP changes
     now = _now()
     _ddb.put_item(Item={
         "id": req_id, "ip": ip, "name": name, "email": email, "company": company,
         "reason": reason, "status": "pending", "created_at": now,
-        "token_hash": _hash(token), "ttl": now + 30 * 86400,
+        "token_hash": _hash(token), "status_key": _hash(status_key), "ttl": now + 30 * 86400,
     })
 
     link = f"{_base_url(event)}/review?id={req_id}&t={urllib.parse.quote(token)}"
@@ -239,18 +243,24 @@ def create_request(event):
         f"link. It will work from the network you sent the request from ({ip}) for {ACCESS_HOURS} hours.\n\n"
         f"Relay Compute\n{SITE_URL}",
     )
-    return _json(201, {"id": req_id, "status": "pending"})
+    return _json(201, {"id": req_id, "status": "pending", "key": status_key})
 
 
 def get_status(event, req_id):
     if not ID_RE.match(req_id or ""):
         return _json(404, {"error": "not_found"})
     item = _ddb.get_item(Key={"id": req_id}).get("Item")
+    key = (event.get("queryStringParameters") or {}).get("k", "")
     try:
         ip = _source_ip(event)
     except ValueError:
-        return _json(400, {"error": "bad_request"})
-    if not item or item["ip"] != ip:  # status, and the demo link, only for the requester's own IP
+        ip = ""
+    # Status, and the demo link, only for the requester: their browser's status key, or the same IP.
+    allowed = item and (
+        (key and item.get("status_key") and hmac.compare_digest(item["status_key"], _hash(key)))
+        or item["ip"] == ip
+    )
+    if not allowed:
         return _json(404, {"error": "not_found"})
     status = item["status"]
     if status == "approved" and int(item.get("expires_at", 0)) <= _now():

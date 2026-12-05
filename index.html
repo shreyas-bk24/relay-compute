@@ -508,8 +508,11 @@
   var KEY = "relay-demo-request";
   var timer = null;
 
-  function store(id) { try { id ? localStorage.setItem(KEY, id) : localStorage.removeItem(KEY); } catch (e) {} }
-  function saved() { try { return localStorage.getItem(KEY); } catch (e) { return null; } }
+  // Saved as {id, k}: the status key lets this browser check the request even if the network's IP changes.
+  function store(req) { try { req ? localStorage.setItem(KEY, JSON.stringify(req)) : localStorage.removeItem(KEY); } catch (e) {} }
+  function saved() {
+    try { var v = JSON.parse(localStorage.getItem(KEY)); return v && v.id ? v : null; } catch (e) { return null; }
+  }
 
   function show(kind, title, text, link) {
     box.hidden = false;
@@ -543,12 +546,21 @@
 
   function enable() { form.querySelectorAll("input, textarea, button").forEach(function (el) { el.disabled = false; }); }
 
-  function poll(id) {
+  function poll(req) {
     clearTimeout(timer);
-    fetch(API_BASE + "/requests/" + encodeURIComponent(id), { cache: "no-store" })
-      .then(function (r) { if (r.status === 404) { store(null); enable(); box.hidden = true; return null; } return r.json(); })
-      .then(function (d) { if (d && render(d)) timer = setTimeout(function () { poll(id); }, 20000); })
-      .catch(function () { timer = setTimeout(function () { poll(id); }, 60000); });
+    fetch(API_BASE + "/requests/" + encodeURIComponent(req.id) + "?k=" + encodeURIComponent(req.k || ""), { cache: "no-store" })
+      .then(function (r) {
+        if (r.status === 404) {
+          // Stop here instead of resetting the form, so the page can't loop.
+          store(null);
+          show("error", "We couldn't find that request", "It may have expired. Send the form again, or message us on LinkedIn.");
+          enable();
+          return null;
+        }
+        return r.json();
+      })
+      .then(function (d) { if (d && render(d)) timer = setTimeout(function () { poll(req); }, 20000); })
+      .catch(function () { timer = setTimeout(function () { poll(req); }, 60000); });
   }
 
   if (!API_BASE) {
@@ -575,7 +587,11 @@
       body: JSON.stringify({ name: name, email: email, company: v("r-company"), reason: v("r-reason"), website: document.getElementById("r-web").value })
     })
       .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
-      .then(function (d) { store(d.id); if (render(d)) timer = setTimeout(function () { poll(d.id); }, 20000); })
+      .then(function (d) {
+        var req = { id: d.id, k: d.key };
+        store(req);
+        if (render(d)) timer = setTimeout(function () { poll(req); }, 20000);
+      })
       .catch(function () { send.disabled = false; show("error", "Couldn't send", "Something went wrong. Try again in a minute, or message us on LinkedIn."); });
   });
 })();
