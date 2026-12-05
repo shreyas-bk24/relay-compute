@@ -209,6 +209,8 @@ def create_request(event):
             key = secrets.token_urlsafe(18)
             _ddb.update_item(Key={"id": item["id"]}, UpdateExpression="SET status_key = :k",
                              ExpressionAttributeValues={":k": _hash(key)})
+            if item["status"] == "pending" and not item.get("tg_msg"):
+                _tg_new_request(item)  # the first alert never went out; try again
             return _json(200, {"id": item["id"], "status": item["status"], "key": key})
 
     req_id = secrets.token_urlsafe(12)
@@ -227,16 +229,20 @@ def create_request(event):
         f"IP: {ip}\nReason: {reason or '-'}\n\nReview it (approve or reject): {link}\n\n"
         f"Approving opens ports {', '.join(map(str, PORTS))} to this IP for {ACCESS_HOURS} hours."
     )
-    _ses.send_email(
-        Source=_from(),
-        Destination={"ToAddresses": [OWNER_EMAIL]},
-        ReplyToAddresses=[email],
-        Message={
-            "Subject": {"Data": f"Relay demo request: {name}" + (f" ({company})" if company else "")},
-            "Body": {"Text": {"Data": text}},
-        },
-    )
     _tg_new_request({"id": req_id, "name": name, "email": email, "company": company, "reason": reason, "ip": ip})
+    try:
+        _ses.send_email(
+            Source=_from(),
+            Destination={"ToAddresses": [OWNER_EMAIL]},
+            ReplyToAddresses=[email],
+            Message={
+                "Subject": {"Data": f"Relay demo request: {name}" + (f" ({company})" if company else "")},
+                "Body": {"Text": {"Data": text}},
+            },
+        )
+    except ClientError as e:
+        # Don't lose the request over email trouble (e.g. SES identity not verified); Telegram still fires.
+        log.error("owner email failed: %s", e.response["Error"].get("Message"))
     _notify_visitor(
         {"email": email},
         "We got your Relay demo request",
