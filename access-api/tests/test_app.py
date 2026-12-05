@@ -39,7 +39,8 @@ def env():
         sg = ec2.create_security_group(GroupName="demo", Description="d", VpcId=vpc)["GroupId"]
         boto3.client("ses").verify_email_identity(EmailAddress="owner@example.com")
         os.environ.update(TABLE_NAME="req", SECURITY_GROUP_ID=sg, DEMO_PORTS="80,8000",
-                          OWNER_EMAIL="owner@example.com", DEMO_URL="http://198.51.100.1/", ACCESS_HOURS="48")
+                          OWNER_EMAIL="owner@example.com", DEMO_URL="http://198.51.100.1/", ACCESS_HOURS="48",
+                          DEMO_API_KEY="demo-key-123")
         import app
         importlib.reload(app)
         yield app, ec2, sg
@@ -141,7 +142,11 @@ def test_visitor_emails(env, monkeypatch):
     t = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(re.search(r"https://\S+", sent["Message"]["Body"]["Text"]["Data"]).group(0)).query))["t"]
     page = app.handler(_evt("POST /review", body=urllib.parse.urlencode({"id": rid, "t": t, "action": "approve"})), None)["body"]
     approved = sent["visitor"][1]["Message"]["Body"]["Text"]["Data"]
-    assert "http://198.51.100.1/" in approved and "emailed the demo link" in page
+    assert "http://198.51.100.1/" in approved and "API key: demo-key-123" in approved and "how-to-use.html" in approved
+    assert "emailed the demo link" in page
+    # the key is only in the visitor's email, never in the public status response
+    st = app.handler(_evt("GET /requests/{id}", path={"id": rid}), None)["body"]
+    assert "demo-key-123" not in st
 
 
 def test_visitor_email_failure_does_not_block_approval(env, monkeypatch):

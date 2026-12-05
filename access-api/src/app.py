@@ -36,6 +36,7 @@ SENDER_NAME = os.environ.get("SENDER_NAME", "Relay Compute")
 NOTIFY_VISITORS = os.environ.get("NOTIFY_VISITORS", "true").lower() == "true"
 SITE_URL = os.environ.get("SITE_URL", "https://shreyas-bk24.github.io/relay-compute/")
 DEMO_URL = os.environ.get("DEMO_URL", "")
+DEMO_API_KEY = os.environ.get("DEMO_API_KEY", "")
 ACCESS_HOURS = int(os.environ.get("ACCESS_HOURS", "48"))
 ALLOWED_ORIGIN = os.environ.get("ALLOWED_ORIGIN", "*")
 TG_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
@@ -330,7 +331,11 @@ def _approve(item):
         item,
         "Your Relay demo access is approved",
         f"Hi {_first(item['name'])},\n\nYour access to the Relay Compute live demo is approved.\n\n"
-        f"Demo: {DEMO_URL}\nOpen until: {_iso(until)}\n\nIt works from the network you requested it from "
+        f"Demo: {DEMO_URL}\n"
+        + (f"API key: {DEMO_API_KEY}\n(paste it into the X-API-Key box at the top of the demo)\n" if DEMO_API_KEY else "")
+        + f"Open until: {_iso(until)}\n\n"
+        f"New to it? Here's how to use the demo: {SITE_URL.rstrip('/')}/how-to-use.html\n\n"
+        f"It works from the network you requested it from "
         f"({item['ip']}). If you've switched networks, send a new request from the site.\n\n"
         f"Reply to this email with any questions, or if you'd like a walkthrough.\n\nRelay Compute\n{SITE_URL}",
     )
@@ -360,8 +365,8 @@ def _reject(item):
 
 
 def _email_note(emailed):
-    return "They've been emailed the demo link." if emailed else (
-        "Their page shows the demo link. The email to them didn't send (SES sandbox?), so you may want to email them yourself.")
+    return "They've been emailed the demo link and API key." if emailed else (
+        "The email to them didn't send (SES sandbox?), so they don't have the API key yet. Email it to them yourself.")
 
 
 def review_action(event):
@@ -465,7 +470,7 @@ def telegram_webhook(event):
     try:
         if action == "a":
             until, emailed = _approve(item)
-            outcome = f"✅ Approved until {_iso(until)}" + ("" if emailed else " (visitor email didn't send)")
+            outcome = f"✅ Approved until {_iso(until)}" + ("" if emailed else " (email didn't send: send them the API key yourself)")
         elif action == "r":
             _reject(item)
             outcome = "❌ Rejected"

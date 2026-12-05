@@ -47,6 +47,11 @@ Parameters:
   DemoUrl:
     Type: String
     Description: Demo address shown to approved visitors, e.g. http://<elastic-ip>/
+  DemoApiKey:
+    Type: String
+    Default: ""
+    NoEcho: true
+    Description: API key for the demo UI, sent to visitors in the approval email. Use a demo-only key if you can
   AccessHours:
     Type: Number
     Default: 48
@@ -112,6 +117,7 @@ Resources:
           TELEGRAM_CHAT_ID: !Ref TelegramChatId
           TELEGRAM_WEBHOOK_SECRET: !Ref TelegramWebhookSecret
           DEMO_URL: !Ref DemoUrl
+          DEMO_API_KEY: !Ref DemoApiKey
           ACCESS_HOURS: !Ref AccessHours
           ALLOWED_ORIGIN: !Ref AllowedOrigin
       Policies:
